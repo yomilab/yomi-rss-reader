@@ -13,6 +13,7 @@ import {
   getSidebarFaviconCacheSizeForTests,
   hydrateSidebarFavicons,
   resetSidebarFaviconCacheForTests,
+  SIDEBAR_FAVICON_CACHE_MAX_BYTES,
   SIDEBAR_FAVICON_CACHE_MAX_ENTRIES,
 } from '@/services/favicons/sidebarFaviconCache';
 import { feedLibraryMutationBus } from '@/services/ui/feedLibraryMutationBus';
@@ -124,6 +125,27 @@ describe('sidebarFaviconCache', () => {
     expect(mocks.getFavicons).toHaveBeenCalledTimes(2);
     expect(mocks.getFavicons.mock.calls[1][0]).toEqual(['feed-0']);
     expect(getSidebarFaviconCacheSizeForTests()).toBe(SIDEBAR_FAVICON_CACHE_MAX_ENTRIES);
+  });
+
+  it('evicts the least recently used icons when retained strings exceed the byte budget', async () => {
+    const large = `data:image/png;base64,${'a'.repeat(Math.floor(SIDEBAR_FAVICON_CACHE_MAX_BYTES / 6))}`;
+    mocks.getFavicons.mockImplementation(async (ids: string[]) => ids.map((id) => ({ id, favicon: large })));
+
+    await hydrateSidebarFavicons([stored('a'), stored('b')]);
+    await hydrateSidebarFavicons([stored('a')]);
+    await hydrateSidebarFavicons([stored('c')]);
+    expect(getSidebarFaviconCacheSizeForTests()).toBe(2);
+    await hydrateSidebarFavicons([stored('a'), stored('c')]);
+    expect(mocks.getFavicons).toHaveBeenCalledTimes(2);
+    await hydrateSidebarFavicons([stored('b')]);
+    expect(mocks.getFavicons).toHaveBeenLastCalledWith(['b']);
+
+    feedLibraryMutationBus.publishFeedPatched('b', {
+      favicon: 'x'.repeat(SIDEBAR_FAVICON_CACHE_MAX_BYTES / 2 + 1),
+    });
+    expect(getSidebarFaviconCacheSizeForTests()).toBe(1);
+    await hydrateSidebarFavicons([stored('b')]);
+    expect(mocks.getFavicons).toHaveBeenCalledTimes(4);
   });
 
   it('updates entries on favicon patches and drops them on clear, emoji, or delete', async () => {

@@ -138,12 +138,12 @@
       "signingIdentity": "-"
     },
     "resources": {
-      "icons/": "icons",
-      "icons-dark/": "icons-dark",
-      "icons-ripple/": "icons-ripple",
-      "icons-ripple-dark/": "icons-ripple-dark",
-      "icons-circle/": "icons-circle",
-      "icons-circle-dark/": "icons-circle-dark"
+      "icons/icon.png": "icons/icon.png",
+      "icons-dark/icon.png": "icons-dark/icon.png",
+      "icons-ripple/icon.png": "icons-ripple/icon.png",
+      "icons-ripple-dark/icon.png": "icons-ripple-dark/icon.png",
+      "icons-circle/icon.png": "icons-circle/icon.png",
+      "icons-circle-dark/icon.png": "icons-circle-dark/icon.png"
     },
     "icon": [
       "icons-circle/32x32.png",

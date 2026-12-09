@@ -1,7 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import EditOutlined from '@mui/icons-material/EditOutlined';
-import UnfoldMoreOutlined from '@mui/icons-material/UnfoldMoreOutlined';
-import UnfoldLessOutlined from '@mui/icons-material/UnfoldLessOutlined';
+import { EditOutlined, UnfoldMoreOutlined, UnfoldLessOutlined } from '@/components/common/Icons';
 import { tagsManager } from '@/services/tags/tagsManager';
 import { feedsManager, type Feed } from '@/services/feeds/feedsManager';
 import { getAllFeedMetadataCached } from '@/services/feeds/feedMetadataCache';
@@ -43,6 +41,8 @@ import {
 } from './tagManagerFeedCache';
 import { sidebarRowLabel } from './sidebarKeyboardNav';
 import './TagManager.css';
+
+const EMPTY_STATION_FEEDS: Feed[] = [];
 
 interface StationFeedItemProps {
   feed: Feed;
@@ -268,7 +268,7 @@ const StationListItem = React.memo<StationListItemProps>(({
   );
 });
 
-export const TagManager: React.FC = () => {
+export const TagManager = React.memo(function TagManager() {
   const [tags, setTags] = useState<Tag[]>([]);
   const [expandedStations, setExpandedStations] = useState<Set<string>>(new Set());
   const [feedCache, setFeedCache] = useState<Map<string, Feed>>(new Map());
@@ -278,6 +278,7 @@ export const TagManager: React.FC = () => {
   expandedStationsRef.current = expandedStations;
   const tagsRef = useRef(tags);
   tagsRef.current = tags;
+  const previousStationFeedsRef = useRef(new Map<string, Feed[]>());
   const { selectedTag, selectTag, selectedFeedId, selectFeed, clearFeedSelection } = useFeedNavigation();
   const feedFaviconRefreshed = useFeedFaviconRefreshed();
   const patchedFeed = useFeedPatchedMutation();
@@ -288,6 +289,23 @@ export const TagManager: React.FC = () => {
   const hydratedStations = useStationsHydratedMutation();
   const stationsReordered = useStationsReorderedMutation();
   const membershipReordered = useStationMembershipReorderedMutation();
+
+  const stationFeedsByName = useMemo(() => {
+    const slices = new Map<string, Feed[]>();
+    for (const tag of tags) {
+      if (!expandedStations.has(tag.name)) continue;
+      const previous = previousStationFeedsRef.current.get(tag.name);
+      const feeds = tag.feedIds.map((id) => feedCache.get(id)).filter((feed): feed is Feed => !!feed);
+      slices.set(tag.name, previous?.length === feeds.length && feeds.every((feed, index) => feed === previous[index])
+        ? previous
+        : feeds);
+    }
+    return slices;
+  }, [expandedStations, feedCache, tags]);
+
+  React.useLayoutEffect(() => {
+    previousStationFeedsRef.current = stationFeedsByName;
+  }, [stationFeedsByName]);
 
   useEffect(() => {
     feedCacheRef.current = feedCache;
@@ -364,12 +382,14 @@ export const TagManager: React.FC = () => {
 
   const handleTagClick = useCallback(async (tagName: string) => {
     try {
-      const tag = tags.find((entry) => entry.name === tagName);
+      const tag = tagsRef.current.find((entry) => entry.name === tagName);
       await selectTag(tagName, {}, tag?.feedIds);
     } catch (error) {
       console.error('Error selecting tag:', error);
     }
-  }, [selectTag, tags]);
+  }, [selectTag]);
+
+  const reloadMembership = useCallback(() => { void loadTags({ force: true }); }, [loadTags]);
 
   const handleOpenFeedEditView = useCallback((target: ManageFeedsTarget) => {
     void openManageFeedsWindow(target);
@@ -394,7 +414,7 @@ export const TagManager: React.FC = () => {
     getId: (tag) => tag.name,
     persist: persistStationOrder,
     onReorder: setTags,
-    onRollback: () => { void loadTags({ force: true }); },
+    onRollback: reloadMembership,
   });
 
   useEffect(() => {
@@ -404,14 +424,7 @@ export const TagManager: React.FC = () => {
 
   // Nested rows paint only while expanded; hydrate just those favicons after paint.
   useEffect(() => {
-    const paintedFeeds: Feed[] = [];
-    for (const tag of tags) {
-      if (!expandedStations.has(tag.name)) continue;
-      for (const feedId of tag.feedIds) {
-        const feed = feedCache.get(feedId);
-        if (feed) paintedFeeds.push(feed);
-      }
-    }
+    const paintedFeeds = Array.from(stationFeedsByName.values()).flat();
     if (!paintedFeeds.some(needsSidebarFavicon)) return;
     let cancelled = false;
     void hydrateSidebarFavicons(paintedFeeds).then((hydrated) => {
@@ -433,7 +446,7 @@ export const TagManager: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [expandedStations, feedCache, tags]);
+  }, [stationFeedsByName]);
 
   useEffect(() => {
     if (!feedFaviconRefreshed) return;
@@ -474,21 +487,20 @@ export const TagManager: React.FC = () => {
   useEffect(() => {
     if (!feedsCountsUpdated) return;
     setFeedCache((prev) => {
-      let changed = false;
-      const next = new Map(prev);
+      let next = prev;
       for (const feedCounts of feedsCountsUpdated.feeds) {
         const current = next.get(feedCounts.id);
-        if (!current) {
+        if (!current || (current.unreadCount === feedCounts.unreadCount && current.articleCount === feedCounts.articleCount)) {
           continue;
         }
-        changed = true;
+        if (next === prev) next = new Map(prev);
         next.set(feedCounts.id, {
           ...current,
           unreadCount: feedCounts.unreadCount,
           articleCount: feedCounts.articleCount,
         });
       }
-      return changed ? next : prev;
+      return next;
     });
   }, [feedsCountsUpdated]);
 
@@ -611,11 +623,7 @@ export const TagManager: React.FC = () => {
       <ul className="tag-list" data-section="stations-group">
         {tags.map((tag) => {
           const isExpanded = expandedStations.has(tag.name);
-          const stationFeeds = isExpanded
-            ? tag.feedIds
-              .map(id => feedCache.get(id))
-              .filter((f): f is Feed => !!f)
-            : [];
+          const stationFeeds = stationFeedsByName.get(tag.name) ?? EMPTY_STATION_FEEDS;
           return (
             <StationListItem
               key={tag.name}
@@ -627,9 +635,9 @@ export const TagManager: React.FC = () => {
               onTagClick={handleTagClick}
               onOpenFeedEditView={handleOpenFeedEditView}
               onSelectFeed={handleStationFeedClick}
-              selectedFeedId={selectedFeedId}
+              selectedFeedId={selectedFeedId && stationFeeds.some((feed) => feed.id === selectedFeedId) ? selectedFeedId : null}
               onMembershipReordered={handleMembershipReordered}
-              onMembershipReload={() => { void loadTags({ force: true }); }}
+              onMembershipReload={reloadMembership}
               setStationRowRef={setStationRowRef}
               onStationDragStart={onStationDragStart}
               onStationDragOver={onStationDragOver}
@@ -641,4 +649,4 @@ export const TagManager: React.FC = () => {
       </ul>
     </div>
   );
-};
+});

@@ -29,34 +29,70 @@ const UPDATE_WINDOW_LABEL: &str = "update";
 const MAIN_WINDOW_LABEL: &str = "main";
 const UPDATE_WINDOW_OPEN_EVENT: &str = "update-window:open";
 
-pub struct UpdateWindowState {
-    payload: Mutex<Option<JsonValue>>,
+#[derive(Default)]
+struct WindowPayload {
+    generation: u64,
+    value: Option<JsonValue>,
 }
 
-impl UpdateWindowState {
-    pub fn new() -> Self {
+struct WindowPayloadState {
+    label: &'static str,
+    payload: Mutex<WindowPayload>,
+}
+
+impl WindowPayloadState {
+    fn new(label: &'static str) -> Self {
         Self {
-            payload: Mutex::new(None),
+            label,
+            payload: Mutex::new(WindowPayload::default()),
         }
     }
 
-    pub fn set_payload(&self, payload: JsonValue) -> Result<(), String> {
+    fn store(&self, payload: JsonValue, reuse_window: bool) -> Result<(u64, bool), String> {
         let mut guard = self
             .payload
             .lock()
-            .map_err(|_| "Update window state lock poisoned.".to_string())?;
-        *guard = Some(payload);
-        Ok(())
+            .map_err(|_| format!("{} window state lock poisoned.", self.label))?;
+        // A generation belongs to a native window instance. Reopening a window
+        // in place updates its payload while keeping its single event listener.
+        let new_generation = !reuse_window || guard.value.is_none();
+        if new_generation {
+            guard.generation += 1;
+        }
+        guard.value = Some(payload);
+        Ok((guard.generation, new_generation))
     }
 
-    pub fn clone_payload(&self) -> Result<JsonValue, String> {
+    fn clone_payload(&self) -> Result<JsonValue, String> {
         let guard = self
             .payload
             .lock()
-            .map_err(|_| "Update window state lock poisoned.".to_string())?;
-        guard
-            .clone()
-            .ok_or_else(|| "No update payload was provided for the Tauri update window.".to_string())
+            .map_err(|_| format!("{} window state lock poisoned.", self.label))?;
+        guard.value.clone().ok_or_else(|| {
+            format!("No {0} payload was provided for the Tauri {0} window.", self.label)
+        })
+    }
+
+    fn clear_generation(&self, generation: u64) {
+        if let Ok(mut guard) = self.payload.lock() {
+            if guard.generation == generation {
+                guard.value = None;
+            }
+        }
+    }
+
+    fn handle_window_event(&self, event: &WindowEvent, generation: u64) {
+        if matches!(event, WindowEvent::Destroyed) {
+            self.clear_generation(generation);
+        }
+    }
+}
+
+pub struct UpdateWindowState(Arc<WindowPayloadState>);
+
+impl UpdateWindowState {
+    pub fn new() -> Self {
+        Self(Arc::new(WindowPayloadState::new(UPDATE_WINDOW_LABEL)))
     }
 }
 
@@ -112,34 +148,11 @@ impl UserInitiatedWindowsState {
     }
 }
 
-pub struct ArticleWindowState {
-    payload: Mutex<Option<JsonValue>>,
-}
+pub struct ArticleWindowState(Arc<WindowPayloadState>);
 
 impl ArticleWindowState {
     pub fn new() -> Self {
-        Self {
-            payload: Mutex::new(None),
-        }
-    }
-
-    pub fn set_payload(&self, article: JsonValue) -> Result<(), String> {
-        let mut guard = self
-            .payload
-            .lock()
-            .map_err(|_| "Article window state lock poisoned.".to_string())?;
-        *guard = Some(article);
-        Ok(())
-    }
-
-    pub fn clone_payload(&self) -> Result<JsonValue, String> {
-        let guard = self
-            .payload
-            .lock()
-            .map_err(|_| "Article window state lock poisoned.".to_string())?;
-        guard
-            .clone()
-            .ok_or_else(|| "No article payload was provided for the Tauri article window.".to_string())
+        Self(Arc::new(WindowPayloadState::new(ARTICLE_WINDOW_LABEL)))
     }
 }
 
@@ -449,12 +462,35 @@ fn inset_macos_traffic_lights(ns_window: &objc2_app_kit::NSWindow, inset: (f64, 
     }
 }
 
-pub fn open_article_window(app: &AppHandle) -> Result<(), String> {
-    open_secondary_window(app, ARTICLE_WINDOW_LABEL)
-}
-
 fn open_secondary_window(app: &AppHandle, label: &str) -> Result<(), String> {
     let window = create_or_get_secondary_window(app, label)?;
+    show_secondary_window(&window, label)
+}
+
+fn open_secondary_window_with_payload(
+    app: &AppHandle,
+    state: &Arc<WindowPayloadState>,
+    payload: JsonValue,
+) -> Result<(), String> {
+    let label = state.label;
+    let existing = app.get_webview_window(label);
+    // Store before the first webview can read the payload. A late Destroyed
+    // event from the previous instance uses its own generation.
+    let (generation, new_generation) = state.store(payload, existing.is_some())?;
+    let window = match (existing, new_generation) {
+        (Some(window), false) => window,
+        _ => match create_or_get_secondary_window(app, label) {
+            Ok(window) => {
+                let state = Arc::clone(state);
+                window.on_window_event(move |event| state.handle_window_event(event, generation));
+                window
+            }
+            Err(error) => {
+                state.clear_generation(generation);
+                return Err(error);
+            }
+        },
+    };
     show_secondary_window(&window, label)
 }
 
@@ -471,16 +507,18 @@ fn emit_secondary_window_open(app: &AppHandle, label: &str, event_name: &str) ->
 pub async fn shell_article_window_open(
     app: AppHandle,
     article: JsonValue,
-    state: State<'_, Arc<ArticleWindowState>>,
+    state: State<'_, ArticleWindowState>,
 ) -> Result<(), String> {
-    state.set_payload(article)?;
-    with_secondary_window_open_lock(ARTICLE_WINDOW_LABEL, || open_article_window(&app)).await
+    with_secondary_window_open_lock(ARTICLE_WINDOW_LABEL, || {
+        open_secondary_window_with_payload(&app, &state.inner().0, article)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "camelCase")]
 pub fn shell_article_window_get_data(
     window: WebviewWindow,
-    state: State<'_, Arc<ArticleWindowState>>,
+    state: State<'_, ArticleWindowState>,
 ) -> Result<JsonValue, String> {
     if window.label() != ARTICLE_WINDOW_LABEL {
         return Err(format!(
@@ -488,18 +526,17 @@ pub fn shell_article_window_get_data(
             window.label()
         ));
     }
-    state.clone_payload()
+    state.inner().0.clone_payload()
 }
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn shell_update_window_open(
     app: AppHandle,
     payload: JsonValue,
-    state: State<'_, Arc<UpdateWindowState>>,
+    state: State<'_, UpdateWindowState>,
 ) -> Result<(), String> {
-    state.set_payload(payload)?;
     with_secondary_window_open_lock(UPDATE_WINDOW_LABEL, || {
-        open_secondary_window(&app, UPDATE_WINDOW_LABEL)?;
+        open_secondary_window_with_payload(&app, &state.inner().0, payload)?;
         if let Err(error) =
             emit_secondary_window_open(&app, UPDATE_WINDOW_LABEL, UPDATE_WINDOW_OPEN_EVENT)
         {
@@ -513,7 +550,7 @@ pub async fn shell_update_window_open(
 #[tauri::command(rename_all = "camelCase")]
 pub fn shell_update_window_get_data(
     window: WebviewWindow,
-    state: State<'_, Arc<UpdateWindowState>>,
+    state: State<'_, UpdateWindowState>,
 ) -> Result<JsonValue, String> {
     if window.label() != UPDATE_WINDOW_LABEL {
         return Err(format!(
@@ -521,7 +558,7 @@ pub fn shell_update_window_get_data(
             window.label()
         ));
     }
-    state.clone_payload()
+    state.inner().0.clone_payload()
 }
 
 fn apply_main_window_bounds(
@@ -721,9 +758,9 @@ mod tests {
         let state = ArticleWindowState::new();
         let article = json!({ "hash": "abc", "title": "Example" });
 
-        state.set_payload(article.clone()).expect("payload should store");
-        let first = state.clone_payload().expect("payload should load");
-        let second = state.clone_payload().expect("payload should load again");
+        state.0.store(article.clone(), false).expect("payload should store");
+        let first = state.0.clone_payload().expect("payload should load");
+        let second = state.0.clone_payload().expect("payload should load again");
         assert_eq!(first, article);
         assert_eq!(second, article);
     }
@@ -734,11 +771,29 @@ mod tests {
         let first = json!({ "hash": "first", "title": "First" });
         let second = json!({ "hash": "second", "title": "Second" });
 
-        state.set_payload(first).expect("first payload should store");
-        assert_eq!(state.clone_payload().unwrap()["hash"], "first");
+        let (generation, _) = state.0.store(first, false).expect("first payload should store");
+        assert_eq!(state.0.clone_payload().unwrap()["hash"], "first");
 
-        state.set_payload(second.clone()).expect("second payload should store");
-        assert_eq!(state.clone_payload().unwrap(), second);
+        let reused = state.0.store(second.clone(), true).expect("second payload should store");
+        assert_eq!(reused, (generation, false));
+        assert_eq!(state.0.clone_payload().unwrap(), second);
+    }
+
+    #[test]
+    fn destroyed_windows_only_clear_payloads_from_their_generation() {
+        for state in [ArticleWindowState::new().0, UpdateWindowState::new().0] {
+            let (first, _) = state.store(json!({ "open": "first" }), false).unwrap();
+            state.handle_window_event(&WindowEvent::Focused(false), first);
+            assert_eq!(state.clone_payload().unwrap()["open"], "first");
+
+            let (second, _) = state.store(json!({ "open": "second" }), false).unwrap();
+            assert!(second > first);
+            state.handle_window_event(&WindowEvent::Destroyed, first);
+            assert_eq!(state.clone_payload().unwrap()["open"], "second");
+
+            state.handle_window_event(&WindowEvent::Destroyed, second);
+            assert!(state.clone_payload().is_err());
+        }
     }
 
     #[test]

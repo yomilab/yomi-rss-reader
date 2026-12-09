@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AudioPlaybackService,
   formatPlaybackTime,
@@ -7,7 +7,38 @@ import { createFakeSoundFactory } from './fakeSound';
 
 const episode = (n: number) => ({ src: `https://example.com/ep${n}.mp3`, title: `Episode ${n}` });
 
+const howler = vi.hoisted(() => ({ loaded: vi.fn(), createSound: vi.fn() }));
+
+vi.mock('howler', () => {
+  howler.loaded();
+  return {
+    Howl: function (options: import('howler').HowlOptions) {
+      return howler.createSound(options);
+    },
+  };
+});
+
 describe('audioPlaybackService', () => {
+  it('loads Howler on playback and discards a track cleared during the first import', async () => {
+    const service = new AudioPlaybackService();
+    howler.createSound.mockImplementation(createFakeSoundFactory().factory);
+    service.enqueue(episode(1));
+    expect(howler.loaded).not.toHaveBeenCalled();
+
+    service.toggle();
+    service.clear();
+    await vi.dynamicImportSettled();
+
+    expect(howler.loaded).toHaveBeenCalledOnce();
+    expect(howler.createSound).not.toHaveBeenCalled();
+    expect(service.getSnapshot().status).toBe('idle');
+
+    service.play(episode(2));
+    expect(howler.createSound).toHaveBeenCalledOnce();
+    expect(service.getSnapshot().status).toBe('playing');
+    service.clear();
+  });
+
   it('keeps every started episode in the queue and plays one at a time', () => {
     const { factory, sounds } = createFakeSoundFactory();
     const service = new AudioPlaybackService(factory);

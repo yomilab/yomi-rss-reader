@@ -134,7 +134,7 @@ pub fn format_csv_value(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
-fn encode_path_segment(segment: &str) -> String {
+pub(super) fn encode_path_segment(segment: &str) -> String {
     segment
         .chars()
         .map(|character| {

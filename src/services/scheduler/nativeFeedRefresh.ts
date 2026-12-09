@@ -1,4 +1,9 @@
-import type { SchedulerNativeCycleFeedResult } from "@/lib/tauriClient/contracts";
+import type {
+  SchedulerNativeCycleFeedBatchPayload,
+  SchedulerNativeCycleFeedPayload,
+  SchedulerNativeCycleFeedResult,
+  SchedulerNativeCycleStartPayload,
+} from "@/lib/tauriClient/contracts";
 import { tauriClient } from "@/lib/tauriClient";
 import { logNativeFeedRefreshCycleAttribution } from "@/services/diagnostics/webKitAttribution";
 import { feedRefreshActivity } from "@/services/feeds/feedRefreshActivity";
@@ -8,8 +13,7 @@ import {
   SCHEDULER_NATIVE_CYCLE_FEED_EVENT,
   SCHEDULER_NATIVE_CYCLE_START_EVENT,
   buildNativeCycleRequest,
-  type SchedulerNativeCycleFeedPayload,
-  type SchedulerNativeCycleStartPayload,
+  isNativeFeedResultCancelled,
 } from "./nativeSchedulerCycle";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -50,14 +54,11 @@ export interface NativeFeedRefreshResult {
 //    rapid switch→switch and avoids duplicate foreground fetches);
 //  - background turns serialize among themselves and defer to any running
 //    foreground turn (background is best-effort, never user-blocking);
-//  - a foreground turn does NOT wait for a running background turn. The two may
-//    overlap; the Rust side serializes DB access via `with_connection`, and
-//    per-feed FIFO is handled by `feedRefreshCoordinator`. The only cost is up
-//    to `foregroundScope.size` duplicate fetches for feeds that also appear in
-//    the in-flight background batch — bounded and concurrent.
+//  - foreground and background turns may overlap. Rust serializes writes on
+//    its writer connection and bounds the shared download memory.
 let foregroundTail: Promise<void> = Promise.resolve();
 let backgroundTail: Promise<void> = Promise.resolve();
-let foregroundCycleSeq = 0;
+let refreshCycleSeq = 0;
 
 /** Test-only: drop stranded FG/BG lock tails after aborted gated cycles. */
 export function resetNativeRefreshLockForTests(): void {
@@ -128,17 +129,12 @@ export async function runNativeFeedRefresh(
   const activityKind = request.activityKind ?? "foreground";
   const scopedFeedIds = scope.onlyFeedIds ?? new Set(request.feedIds ?? []);
   const effectiveCycleId = request.cycleId
-    ?? (activityKind === "foreground" && request.signal ? `fg-${++foregroundCycleSeq}` : undefined);
+    ?? `${activityKind === "foreground" ? "fg" : "bg"}-${++refreshCycleSeq}`;
 
   const isScopedFeedEvent = (feedId: string): boolean =>
     scopedFeedIds.size === 0 || scopedFeedIds.has(feedId);
 
-  const matchesCycleId = (eventCycleId: string | undefined): boolean => {
-    if (!effectiveCycleId) {
-      return true;
-    }
-    return eventCycleId === effectiveCycleId;
-  };
+  const matchesCycleId = (eventCycleId: string | undefined): boolean => eventCycleId === effectiveCycleId;
 
   return withNativeRefreshLock(async () => {
     throwIfAborted(request.signal);
@@ -147,16 +143,31 @@ export async function runNativeFeedRefresh(
     const queuedRelease = {
       release: null as ((feedId?: string) => void) | null,
     };
-    const abortNativeCycle = (): void => {
-      if (!effectiveCycleId) {
+    const reportedFeedIds = new Set<string>();
+    const reportFeed = (payload: SchedulerNativeCycleFeedPayload): void => {
+      if (!isScopedFeedEvent(payload.feedId) || reportedFeedIds.has(payload.feedId)) {
         return;
       }
+      reportedFeedIds.add(payload.feedId);
+      if (!isNativeFeedResultCancelled(payload)) {
+        feedRefreshActivity.recordInteractiveRefreshFeedSettled(payload.feedId);
+      }
+      queuedRelease.release?.(payload.feedId);
+      request.onFeedSettled?.(payload.feedId);
+      request.onFeedComplete?.(payload);
+    };
+    const reportCycleFeed = (feed: SchedulerNativeCycleFeedResult): void => reportFeed({
+      ...feed,
+      cycleId: effectiveCycleId,
+      requestId: `${effectiveCycleId}:${feed.feedId}`,
+    });
+    const abortNativeCycle = (): void => {
       void tauriClient.scheduler?.cancelNativeCycle?.({ cycleId: effectiveCycleId })?.catch(() => undefined);
     };
     let removeAbortListener: (() => void) | null = null;
 
     try {
-      if (activityKind === "foreground" && request.signal && effectiveCycleId) {
+      if (activityKind === "foreground" && request.signal) {
         request.signal.addEventListener("abort", abortNativeCycle, { once: true });
         removeAbortListener = () => {
           request.signal?.removeEventListener("abort", abortNativeCycle);
@@ -187,19 +198,17 @@ export async function runNativeFeedRefresh(
       );
       unlisteners.push(startUnlisten);
 
-      const feedUnlisten = await listen<SchedulerNativeCycleFeedPayload>(
+      const feedUnlisten = await listen<SchedulerNativeCycleFeedPayload | SchedulerNativeCycleFeedBatchPayload>(
         SCHEDULER_NATIVE_CYCLE_FEED_EVENT,
         (event) => {
           if (!matchesCycleId(event.payload.cycleId)) {
             return;
           }
-          if (!isScopedFeedEvent(event.payload.feedId)) {
-            return;
+          if ("feeds" in event.payload) {
+            event.payload.feeds.forEach(reportCycleFeed);
+          } else {
+            reportFeed(event.payload);
           }
-          feedRefreshActivity.recordInteractiveRefreshFeedSettled(event.payload.feedId);
-          queuedRelease.release?.(event.payload.feedId);
-          request.onFeedSettled?.(event.payload.feedId);
-          request.onFeedComplete?.(event.payload);
         },
       );
       unlisteners.push(feedUnlisten);
@@ -215,6 +224,7 @@ export async function runNativeFeedRefresh(
           forceRefreshFeedIds,
           concurrency: request.concurrency ?? getSchedulerConcurrency(),
           cycleId: effectiveCycleId,
+          background: activityKind === "background",
         }),
       );
 
@@ -226,19 +236,17 @@ export async function runNativeFeedRefresh(
         throwIfAborted(request.signal);
       }
 
-      if (feedRefreshActivity.getSnapshot().interactiveRefreshScopeTotal > 0) {
-        for (const feedResult of result.feedResults) {
-          feedRefreshActivity.recordInteractiveRefreshFeedSettled(feedResult.feedId);
-        }
-      }
-
       const insertedByFeedId = new Map<string, number>();
       let changedFeeds = 0;
       let notModifiedFeeds = 0;
       let failedFeeds = 0;
 
       for (const feedResult of result.feedResults) {
-        if (feedResult.status === "changed") {
+        // The invoke response can reach the renderer ahead of a final event.
+        reportCycleFeed(feedResult);
+        if (isNativeFeedResultCancelled(feedResult)) {
+          continue;
+        } else if (feedResult.status === "changed") {
           changedFeeds += 1;
         } else if (feedResult.status === "not-modified") {
           notModifiedFeeds += 1;

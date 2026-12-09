@@ -3,7 +3,7 @@ import {
   buildNativeCycleBoosts,
   buildNativeCycleOptions,
   buildNativeCycleRequest,
-  collectFeedIdsNeedingCountSync,
+  getCommittedFeedCounts,
   isNativeFeedIngestionEnabled,
 } from "@/services/scheduler/nativeSchedulerCycle";
 
@@ -47,23 +47,21 @@ describe("nativeSchedulerCycle", () => {
       concurrency: 4,
       now: 1_700_000_000_000,
       cycleId: "native-3",
+      background: true,
     });
 
     expect(request.execute).toBe(true);
     expect(request.concurrency).toBe(4);
     expect(request.nowMs).toBe(1_700_000_000_000);
     expect(request.cycleId).toBe("native-3");
+    expect(request.background).toBe(true);
     expect(request.options?.excludeFeedIds).toEqual(["feed-skip"]);
   });
 
-  it("collects changed feeds for count sync", () => {
-    expect(
-      collectFeedIdsNeedingCountSync([
-        { feedId: "feed-1", status: "changed", insertedCount: 2 },
-        { feedId: "feed-2", status: "not-modified", insertedCount: 0 },
-        { feedId: "feed-3", status: "failed" },
-      ]),
-    ).toEqual(["feed-1"]);
+  it("accepts committed zero counts and detects legacy results without both counts", () => {
+    expect(getCommittedFeedCounts({ feedId: "feed-1", articleCount: 4, unreadCount: 0 }))
+      .toEqual({ feedId: "feed-1", articleCount: 4, unreadCount: 0 });
+    expect(getCommittedFeedCounts({ feedId: "feed-2", articleCount: 4 })).toBeUndefined();
   });
 
   it("defaults native ingestion to enabled unless explicitly disabled", () => {

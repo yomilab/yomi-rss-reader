@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::Write,
     path::Path,
@@ -7,7 +8,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -200,7 +201,6 @@ pub(crate) fn export_saved_articles_to_zip(
     connection: &Connection,
     output_path: &Path,
 ) -> Result<(i64, u64), String> {
-    let article_count = count_saved_articles(connection)?;
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("Failed to create export directory: {error}"))?;
@@ -212,25 +212,32 @@ pub(crate) fn export_saved_articles_to_zip(
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     let mut csv_body = String::from("title,url,time_added,tags\n");
-    let mut used_names = std::collections::HashMap::new();
+    let mut used_names = HashMap::new();
     let mut exported_index = Vec::<SavedArticleIndexEntry>::new();
-    let mut offset = 0_i64;
+    let tags_by_feed = load_export_feed_tags(connection)?;
+    let mut cursor = None::<(String, String)>;
 
-    while offset < article_count {
-        let rows = get_saved_articles_page(connection, PAGE_SIZE, offset)?;
-        for row in rows {
+    loop {
+        let rows = get_saved_articles_page(
+            connection,
+            PAGE_SIZE,
+            cursor
+                .as_ref()
+                .map(|(date, id)| (date.as_str(), id.as_str())),
+        )?;
+        for row in &rows {
             let (normalized_title, file_name) =
                 create_saved_article_markdown_file_name(row.title.as_deref(), &mut used_names);
-            let time_added = saved_article_time_added(&row);
-            let tags = feed_tags_for_article(connection, row.feed_id.as_deref())?;
+            let time_added = saved_article_time_added(row);
+            let tags = row.feed_id.as_ref().and_then(|id| tags_by_feed.get(id));
             csv_body.push_str(&format!(
                 "{},{},{time_added},{}\n",
                 format_csv_value(&normalized_title),
                 format_csv_value(row.link.as_deref().unwrap_or("")),
-                format_csv_value(&tags),
+                format_csv_value(tags.map(String::as_str).unwrap_or("")),
             ));
 
-            let markdown = create_saved_article_markdown(&row);
+            let markdown = create_saved_article_markdown(row);
             let archive_path = format!("articles/{file_name}");
             zip.start_file(&archive_path, options)
                 .map_err(|error| format!("Failed to start ZIP entry: {error}"))?;
@@ -242,7 +249,10 @@ pub(crate) fn export_saved_articles_to_zip(
                 file_name,
             });
         }
-        offset += PAGE_SIZE;
+        if rows.len() < PAGE_SIZE as usize {
+            break;
+        }
+        cursor = rows.into_iter().last().map(|row| (row.saved_date, row.id));
     }
 
     zip.start_file("pocket.csv", options)
@@ -263,7 +273,7 @@ pub(crate) fn export_saved_articles_to_zip(
         .map(|metadata| metadata.len())
         .unwrap_or(0);
 
-    Ok((article_count, written_bytes))
+    Ok((exported_index.len() as i64, written_bytes))
 }
 
 fn run_export_job(
@@ -273,7 +283,7 @@ fn run_export_job(
     job_id: &str,
 ) -> Result<(), String> {
     let started_at = Instant::now();
-    let connection = Connection::open(db_path)
+    let connection = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("Failed to open database for export: {error}"))?;
 
     let article_count = count_saved_articles(&connection)?;
@@ -366,23 +376,29 @@ fn estimate_saved_articles_export_bytes(connection: &Connection) -> Result<i64, 
         .map_err(|error| format!("Failed to estimate saved export size: {error}"))
 }
 
-fn feed_tags_for_article(connection: &Connection, feed_id: Option<&str>) -> Result<String, String> {
-    let Some(feed_id) = feed_id else {
-        return Ok(String::new());
-    };
-
+fn load_export_feed_tags(connection: &Connection) -> Result<HashMap<String, String>, String> {
     let mut statement = connection
-        .prepare(
-            "SELECT tag_name FROM feed_tags WHERE feed_id = ?1 ORDER BY tag_name COLLATE NOCASE",
+        .prepare_cached(
+            "SELECT feed_id, tag_name FROM feed_tags ORDER BY feed_id, tag_name COLLATE NOCASE",
         )
         .map_err(|error| format!("Failed to prepare feed tag lookup: {error}"))?;
     let tags = statement
-        .query_map([feed_id], |row| row.get::<_, String>(0))
-        .map_err(|error| format!("Failed to query feed tags: {error}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to read feed tag row: {error}"))?;
-
-    Ok(tags.join("|"))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("Failed to query feed tags: {error}"))?;
+    let mut by_feed = HashMap::<String, String>::new();
+    for row in tags {
+        let (id, tag) = row.map_err(|error| format!("Failed to read feed tag row: {error}"))?;
+        by_feed
+            .entry(id)
+            .and_modify(|value| {
+                value.push('|');
+                value.push_str(&tag);
+            })
+            .or_insert(tag);
+    }
+    Ok(by_feed)
 }
 
 fn saved_article_time_added(row: &SavedArticleRecord) -> i64 {

@@ -1,12 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MotionConfig, motion } from 'motion/react';
 
-import './styles/base.css';
-import './styles/view.css';
+import './styles/app.css';
 
 import { Sidebar } from './components/Sidebar/Sidebar';
 import { MainArea } from './components/MainArea/MainArea';
-import { ArticleView } from './components/MainArea/ArticleView';
+import type { ArticleView } from './components/MainArea/ArticleView';
 import { NotificationToast } from './components/common/NotificationToast';
 import { CommandPaletteHost } from './components/CommandPalette/CommandPaletteHost';
 import { MiniPlayerHost } from './components/common/MiniPlayer';
@@ -17,7 +16,6 @@ import {
   useAppShortcuts,
   useArticleDeckState,
   useElementWidth,
-  useFeedSchedulerLifecycle,
   useGlobalFetchLogging,
   useOpmlWorkflowListener,
   useStartupMigration,
@@ -50,6 +48,7 @@ import {
   ARTICLE_LAYER_TRANSITION_MS,
 } from './constants';
 import { logger } from './services/logger';
+import { isCloseArticleViewShortcut, keybindingService } from './services/shortcuts/shortcutService';
 
 const ACCEPTED_XML_MIME_TYPES = new Set([
   'text/xml',
@@ -78,7 +77,6 @@ export const App: React.FC = () => {
   useSystemAccentColor();
   useGlobalFetchLogging();
   useStartupMigration();
-  useFeedSchedulerLifecycle(true);
 
   useMountEffect(() => {
     logger.info('AppLifecycle', 'App component loaded', {
@@ -95,6 +93,7 @@ export const App: React.FC = () => {
     articleViewOverlayPhase,
     setArticleViewOverlayPhase,
     requestCloseArticle,
+    completeArticleClose,
   } = useFeedOverlay();
 
   const {
@@ -116,6 +115,8 @@ export const App: React.FC = () => {
   const articleLayerRef = useRef<HTMLDivElement>(null);
   const opmlDragDepthRef = useRef(0);
   const [isOpmlDragActive, setIsOpmlDragActive] = useState(false);
+  const [ArticleDeck, setArticleDeck] = useState<typeof ArticleView | null>(null);
+  const cancelledDeckTrigger = useRef(0);
   const appToastMessage = useUserMessageChannel(APP_TOAST_CHANNEL);
   const isDeckOpen = useArticleDeckState({
     activeArticleHash,
@@ -123,6 +124,42 @@ export const App: React.FC = () => {
     isArticleClosing,
     setArticleViewOverlayPhase,
   });
+
+  useEffect(() => {
+    if (ArticleDeck || articleOpenTrigger === 0) return;
+    let current = true;
+    void import('./components/MainArea/ArticleView').then(({ ArticleView }) => {
+      if (current) setArticleDeck(() => ArticleView);
+    }).catch((error: unknown) => {
+      if (!current) return;
+      logger.error('ArticleView', 'Failed to load the reader', { error });
+      appToastService.show('Couldn’t open the article. Try again.');
+      requestCloseArticle();
+    });
+    return () => { current = false; };
+  }, [ArticleDeck, articleOpenTrigger, requestCloseArticle]);
+
+  useEffect(() => {
+    if (ArticleDeck || !isArticleClosing) return;
+    // A close during the first load cannot be handed off to a mounted reader.
+    cancelledDeckTrigger.current = articleOpenTrigger;
+    completeArticleClose();
+  }, [ArticleDeck, articleOpenTrigger, completeArticleClose, isArticleClosing]);
+
+  useEffect(() => {
+    if (ArticleDeck || !isDeckOpen) return;
+    return keybindingService.register({
+      type: 'keydown',
+      capture: true,
+      priority: 200,
+      handler: (event) => {
+        if (!isCloseArticleViewShortcut(event)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        requestCloseArticle();
+      },
+    });
+  }, [ArticleDeck, isDeckOpen, requestCloseArticle]);
   useOpmlWorkflowListener();
   useAppShortcuts({
     refreshFeed,
@@ -311,7 +348,9 @@ export const App: React.FC = () => {
           transition={articleTransition}
           data-section="article-layer"
         >
-          <ArticleView deckOpen={isDeckOpen} />
+          {ArticleDeck && articleOpenTrigger > cancelledDeckTrigger.current
+            ? <ArticleDeck deckOpen={isDeckOpen} />
+            : isDeckVisuallyOpen && <div className="article-deck-loading" role="status">Loading article…</div>}
         </motion.div>
         {isOpmlDragActive && (
           <div className="opml-drop-overlay" aria-hidden="true" data-component="opml-drop-overlay">
@@ -323,7 +362,7 @@ export const App: React.FC = () => {
         <NotificationToast message={appToastMessage} data-component="app-toast" />
       )}
       <MiniPlayerHost />
-      <CommandPaletteHost />
+      <CommandPaletteHost articleViewReady={ArticleDeck !== null} />
     </div>
     </MotionConfig>
   );

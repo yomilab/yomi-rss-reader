@@ -17,7 +17,31 @@ export interface Author {
   uri?: string;
 }
 
-export interface Article {
+export interface ArticleMediaMetadata {
+  leadImage?: string;
+  audioUrl?: string;
+  audioDuration?: number;
+  audioMimeType?: string;
+  previewImage?: string;
+  enclosures?: Enclosure[];
+  duration?: number;
+  episodeNumber?: number;
+  seasonNumber?: number;
+}
+
+export interface ArticleFeedPresentation {
+  feedTitle?: string;
+  feedEmoji?: string;
+  feedFavicon?: string;
+  feedFaviconStored?: boolean;
+  feedFaviconColor?: string;
+  feedFaviconHasTransparency?: boolean;
+  feedFaviconBgLight?: string;
+  feedFaviconBgDark?: string;
+  feedImage?: string;
+}
+
+export interface Article extends ArticleMediaMetadata, ArticleFeedPresentation {
   hash: string;
   title: string;
   description: string;
@@ -28,12 +52,8 @@ export interface Article {
   fetchedDate: string;
   feedId: string;
   feedUrl: string;
-  feedTitle?: string;
-  feedFavicon?: string;
-  feedFaviconHasTransparency?: boolean;
-  feedFaviconBgLight?: string;
-  feedFaviconBgDark?: string;
-  feedImage?: string;
+  /** SQLite's raw sort key for the source that produced this list row. */
+  listSortDate?: string | null;
   read: boolean;
   lastReadAt?: string;
   starred: boolean;
@@ -44,15 +64,10 @@ export interface Article {
   updatedDate?: string;
   summary?: string;
   guid?: string;
-  previewImage?: string;
   thumbnail?: MediaThumbnail;
   images?: string[];
-  enclosures?: Enclosure[];
   categories?: string[];
   authors?: Author[];
-  duration?: number;
-  episodeNumber?: number;
-  seasonNumber?: number;
   /** Search results only: excerpt of the article text around the match, shown in
    * place of the description when the match is only in the text. */
   searchSnippet?: string;
@@ -66,7 +81,7 @@ export interface ArticleHighlight {
   createdDate: string;
 }
 
-export interface SavedArticle {
+export interface SavedArticle extends ArticleMediaMetadata, ArticleFeedPresentation {
   id: string;
   articleHash: string;
   title: string;
@@ -79,16 +94,6 @@ export interface SavedArticle {
   lastReadAt?: string;
   feedId: string;
   feedUrl: string;
-  feedTitle?: string;
-  feedFavicon?: string;
-  feedFaviconHasTransparency?: boolean;
-  feedFaviconBgLight?: string;
-  feedFaviconBgDark?: string;
-  previewImage?: string;
-  enclosures?: Enclosure[];
-  duration?: number;
-  episodeNumber?: number;
-  seasonNumber?: number;
   highlights: ArticleHighlight[];
   notes?: string;
 }

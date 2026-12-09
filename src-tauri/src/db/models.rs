@@ -23,6 +23,30 @@ pub fn parse_json_array(raw: Option<String>) -> Vec<JsonValue> {
         .unwrap_or_default()
 }
 
+pub(super) fn retain_list_metadata(metadata: &mut Option<JsonValue>) {
+    if let Some(JsonValue::Object(fields)) = metadata {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "previewImage"
+                    | "leadImage"
+                    | "audioUrl"
+                    | "audioDuration"
+                    | "audioMimeType"
+                    | "duration"
+                    | "episodeNumber"
+                    | "seasonNumber"
+                    | "isFeedLinked"
+            ) || key.starts_with("podcast")
+                || key.starts_with("enclosure")
+        });
+        if !fields.is_empty() {
+            return;
+        }
+    }
+    *metadata = None;
+}
+
 pub fn parse_string_array(raw: Option<String>) -> Vec<String> {
     raw.and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default()
@@ -215,11 +239,45 @@ pub struct ArticleRecord {
     pub metadata: Option<JsonValue>,
     pub feed_url: Option<String>,
     pub feed_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub feed_favicon: Option<String>,
     pub feed_favicon_has_transparency: Option<bool>,
     pub feed_favicon_bg_light: Option<String>,
     pub feed_favicon_bg_dark: Option<String>,
     pub feed_image: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListFeedMetadata {
+    pub title: String,
+    pub url: String,
+    pub emoji: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favicon: Option<String>,
+    pub favicon_stored: bool,
+    pub favicon_color: Option<String>,
+    pub favicon_has_transparency: Option<bool>,
+    pub favicon_bg_light: Option<String>,
+    pub favicon_bg_dark: Option<String>,
+    pub feed_image: Option<String>,
+}
+
+impl ListFeedMetadata {
+    pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            title: row.get("title")?,
+            url: row.get("url")?,
+            emoji: row.get("emoji")?,
+            favicon: row.get("favicon")?,
+            favicon_stored: row.get("favicon_stored")?,
+            favicon_color: row.get("favicon_dominant_color")?,
+            favicon_has_transparency: row.get("favicon_has_transparency")?,
+            favicon_bg_light: row.get("favicon_bg_light")?,
+            favicon_bg_dark: row.get("favicon_bg_dark")?,
+            feed_image: row.get("image")?,
+        })
+    }
 }
 
 impl ArticleRecord {
@@ -310,7 +368,7 @@ impl SavedArticleRecord {
             feed_favicon_has_transparency: feed_favicon_has_transparency.map(i64_to_bool),
             feed_favicon_bg_light: row.get("feed_favicon_bg_light")?,
             feed_favicon_bg_dark: row.get("feed_favicon_bg_dark")?,
-            feed_image: row.get("preview_image")?,
+            feed_image: row.get("feed_image").unwrap_or(None),
             preview_image: row.get("preview_image")?,
             metadata: parse_json_value(metadata_json),
             highlights: parse_json_array(highlights_json),

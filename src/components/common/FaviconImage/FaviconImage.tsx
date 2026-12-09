@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import StarIcon from '@mui/icons-material/Star';
+import { Star as StarIcon } from '@/components/common/Icons';
 import { DEFAULT_FEED_EMOJI } from '@/constants';
 import './FaviconImage.css';
 

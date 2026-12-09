@@ -8,7 +8,7 @@ import {
   defaultSurfaceFillOpacityForOs,
   endSurfaceFillDrag,
 } from '@/services/settings/surfaceFillOpacity';
-import type { ArticleRetention, ContentParser, ReadingLayoutSettings, UiThemeVariant } from '@/services/settings';
+import type { ArticleRetention, ContentParser, ReadingLayoutSettings, UiThemeVariant, UserSettings } from '@/services/settings';
 import type { BackgroundUpdateMode } from '@/services/scheduler/types';
 import { DEFAULT_READER_THEME, normalizeReaderTheme } from '@/services/settings/readerThemes';
 import {
@@ -54,7 +54,7 @@ export const notifySettingsChanged = (immediate = false): void => {
  * panes, so switching categories never reloads or flickers and an in-flight surface-opacity
  * drag survives a tab switch until the window closes.
  */
-export function useSettingsWindowState() {
+export function useSettingsWindowState(initialSettings?: UserSettings) {
   const [backgroundUpdate, setBackgroundUpdate] = useState<BackgroundUpdateMode>(
     DEFAULT_SETTINGS.backgroundUpdate,
   );
@@ -104,9 +104,9 @@ export function useSettingsWindowState() {
   useEffect(() => {
     let disposed = false;
 
-    const loadSettings = async () => {
+    const loadSettings = async (snapshot?: UserSettings) => {
       try {
-        const settings = await settingsManager.getSettings();
+        const settings = snapshot ?? await settingsManager.getSettings();
         if (disposed || surfaceFillDraggingRef.current) {
           return;
         }
@@ -128,14 +128,15 @@ export function useSettingsWindowState() {
         setSavedArticlesSyncFolder(settings.savedArticlesSyncFolder ?? null);
 
         if (window.kijiAPI?.getSystemAppIconState) {
-          setSystemAppIcon(await window.kijiAPI.getSystemAppIconState());
+          const icon = await window.kijiAPI.getSystemAppIconState();
+          if (!disposed) setSystemAppIcon(icon);
         }
       } catch (error) {
         console.error('Error loading settings:', error);
       }
     };
 
-    void loadSettings();
+    void loadSettings(initialSettings);
 
     const reloadFromPersistedSettings = () => {
       void loadSettings();
@@ -153,7 +154,7 @@ export function useSettingsWindowState() {
       }
       removeFocusListener();
     };
-  }, []);
+  }, [initialSettings]);
 
   useEffect(() => {
     const flushSurfaceFillOpacity = () => {

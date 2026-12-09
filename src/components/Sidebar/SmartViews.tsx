@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ArchiveIcon from '@mui/icons-material/Archive';
-import MarkEmailUnreadIcon from '@mui/icons-material/MarkEmailUnread';
-import MarkEmailReadIcon from '@mui/icons-material/MarkEmailRead';
-import InventoryIcon from '@mui/icons-material/Inventory';
-import EditOutlined from '@mui/icons-material/EditOutlined';
+import {
+  Archive as ArchiveIcon,
+  MarkEmailUnread as MarkEmailUnreadIcon,
+  MarkEmailRead as MarkEmailReadIcon,
+  Inventory as InventoryIcon,
+  EditOutlined,
+  type IconComponent,
+} from '@/components/common/Icons';
 import { DEFAULT_SMART_VIEW_DEFINITIONS, type SmartViewId } from '@/constants';
 import { useFeedNavigation } from '@/contexts/FeedContext';
 import { openManageFeedsWindow } from '@/services/ui/openManageFeedsWindow';
@@ -20,7 +23,7 @@ import './SmartViews.css';
 interface SmartView {
   id: SmartViewId;
   label: string;
-  icon: React.ComponentType<{ sx?: { fontSize: string; fontWeight?: string } }>;
+  icon: IconComponent;
   emoji?: string;
 }
 
@@ -29,8 +32,9 @@ const TodayIcon: SmartView['icon'] = ({ sx }) => (
   <svg
     className="smart-view-glyph"
     data-glyph="today"
-    width={sx?.fontSize ?? '1em'}
-    height={sx?.fontSize ?? '1em'}
+    width="1em"
+    height="1em"
+    style={sx}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"

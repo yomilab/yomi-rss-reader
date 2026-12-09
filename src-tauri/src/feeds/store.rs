@@ -1,18 +1,19 @@
+use crate::db::articles::retain_new_feed_memberships;
+use crate::db::feeds::FeedForExecution;
+use crate::db::retention::{drop_purged_items, RetentionState};
 use crate::db::{
-    insert_articles_batch, sync_feed_article_counts_batch, update_feed, FeedUpdate,
-    ArticleRecord,
+    insert_articles_batch, sync_feed_article_counts_batch, with_savepoint, ArticleRecord, DbState,
 };
+use crate::diagnostics::robustness::{record, RobustnessCounter};
 use crate::feeds::convert::{convert_feed_items_to_articles, ConvertContext};
 use crate::feeds::frequency::compute_frequency_from_dates;
 use crate::feeds::parse::parse_feed_preview;
+use crate::net::FeedFetchWithCacheResponse;
 use chrono::Utc;
-use rusqlite::Connection;
+use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::State;
-
-use crate::db::retention::{drop_purged_items, RetentionState};
-use crate::db::{with_savepoint, DbState};
-use crate::diagnostics::robustness::{record, RobustnessCounter};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +52,7 @@ pub struct StoreParsedFeedResponse {
 #[derive(Debug, Clone)]
 struct PreparedFeedStore {
     feed_id: String,
+    feed_url: String,
     articles: Vec<ArticleRecord>,
     parsed_item_count: usize,
     parser_path: String,
@@ -76,7 +78,6 @@ fn prepare_parsed_feed_content(
         feed_id: &request.feed_id,
         feed_url: &request.feed_url,
         feed_title: request.feed_title.as_deref(),
-        feed_favicon: request.feed_favicon.as_deref(),
         feed_favicon_has_transparency: request.feed_favicon_has_transparency,
         feed_favicon_bg_light: request.feed_favicon_bg_light.as_deref(),
         feed_favicon_bg_dark: request.feed_favicon_bg_dark.as_deref(),
@@ -92,6 +93,7 @@ fn prepare_parsed_feed_content(
 
     Ok(PreparedFeedStore {
         feed_id: request.feed_id,
+        feed_url: request.feed_url,
         articles,
         parsed_item_count: preview.item_count,
         parser_path: preview.parser_path,
@@ -103,17 +105,63 @@ fn prepare_parsed_feed_content(
     })
 }
 
-/// Writer step: article inserts, feed metadata (etag/last_modified) and count
-/// sync commit together in ONE transaction, so a failure can never leave
-/// articles without counts or — worse — an advanced etag without articles
-/// (the next conditional GET would 304 and the items would be lost).
+struct SuccessfulFetch<'a> {
+    feed_id: &'a str,
+    feed_url: Option<&'a str>,
+    last_fetched: &'a str,
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+    update_frequency_score: Option<f64>,
+    body_hash: Option<&'a str>,
+    expected_hash: Option<&'a str>,
+}
+
+fn write_success_metadata(
+    connection: &Connection,
+    update: SuccessfulFetch<'_>,
+) -> Result<Option<(i64, i64)>, String> {
+    connection
+        .prepare_cached(
+            "UPDATE feeds SET last_fetched = :last_fetched,
+                 last_failed_fetch_at = NULL, consecutive_failures = 0,
+                 etag = COALESCE(:etag, etag),
+                 last_modified_header = COALESCE(:last_modified, last_modified_header),
+                 update_frequency_score = COALESCE(:score, update_frequency_score),
+                 last_body_hash = COALESCE(:body_hash, last_body_hash)
+             WHERE id = :id AND (:url IS NULL OR url = :url)
+                 AND (:expected_hash IS NULL OR last_body_hash = :expected_hash)
+             RETURNING COALESCE(article_count, 0), COALESCE(unread_count, 0)",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_row(
+                    named_params! {
+                        ":id": update.feed_id,
+                        ":url": update.feed_url,
+                        ":last_fetched": update.last_fetched,
+                        ":etag": update.etag,
+                        ":last_modified": update.last_modified,
+                        ":score": update.update_frequency_score,
+                        ":body_hash": update.body_hash,
+                        ":expected_hash": update.expected_hash,
+                    },
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+        })
+        .map_err(|error| format!("Failed to update feed refresh metadata: {error}"))
+}
+
+/// Commit articles, validators, the fingerprint and counts in one savepoint.
 fn write_prepared_feed_content(
     connection: &Connection,
     prepared: PreparedFeedStore,
     retention: &RetentionState,
-) -> Result<StoreParsedFeedResponse, String> {
+    body_hash: Option<&str>,
+) -> Result<Option<StoreParsedFeedResponse>, String> {
     let PreparedFeedStore {
         feed_id,
+        feed_url,
         articles,
         parsed_item_count,
         parser_path,
@@ -125,95 +173,235 @@ fn write_prepared_feed_content(
     } = prepared;
 
     let result = with_savepoint(connection, "store_parsed_feed", |connection| {
-        // Items removed by automatic cleanup must not return as new unread.
-        let articles = drop_purged_items(connection, retention, &feed_id, articles)?;
-        // Articles first, then etag: order is kept inside the transaction too.
-        let inserted_count = if articles.is_empty() {
-            0
-        } else {
-            insert_articles_batch(connection, &articles)?
+        let Some((mut article_count, mut unread_count)) = write_success_metadata(
+            connection,
+            SuccessfulFetch {
+                feed_id: &feed_id,
+                feed_url: body_hash.map(|_| feed_url.as_str()),
+                last_fetched: &last_fetched,
+                etag: etag.as_deref(),
+                last_modified: last_modified.as_deref(),
+                update_frequency_score,
+                body_hash,
+                expected_hash: None,
+            },
+        )?
+        else {
+            // The subscription was removed or its URL changed during the fetch.
+            return Ok(None);
         };
 
-        update_feed(
-            connection,
-            &feed_id,
-            FeedUpdate {
-                last_fetched: Some(Some(last_fetched)),
-                last_failed_fetch_at: Some(None),
-                consecutive_failures: Some(0),
-                etag: etag.map(Some),
-                last_modified_header: last_modified.map(Some),
-                update_frequency_score,
-                title: None,
-                url: None,
-                created_at: None,
-                description: None,
-                unread_count: None,
-                article_count: None,
-                tags: None,
-                favicon: None,
-                favicon_has_transparency: None,
-                favicon_dominant_color: None,
-                favicon_bg_light: None,
-                favicon_bg_dark: None,
-                favicon_fetch_failed: None,
-                emoji: None,
-                image: None,
-                categories: None,
-                language: None,
-                is_podcast: None,
-                podcast_metadata: None,
-                reader_mode_enabled: None,
-                sort_order: None,
-                last_favicon_refresh: None,
-            },
-        )?;
+        let mut articles = drop_purged_items(connection, retention, &feed_id, articles)?;
+        retain_new_feed_memberships(connection, &feed_id, &mut articles)?;
+        let inserted_count = insert_articles_batch(connection, &articles)?;
+        if inserted_count > 0 {
+            let counts =
+                sync_feed_article_counts_batch(connection, std::slice::from_ref(&feed_id))?;
+            article_count = counts[0].article_count;
+            unread_count = counts[0].unread_count;
+        }
 
-        let counts = sync_feed_article_counts_batch(connection, &[feed_id.clone()])?;
-        let (unread_count, article_count) = counts
-            .first()
-            .map(|entry| (entry.unread_count, entry.article_count))
-            .unwrap_or((0, 0));
-        Ok((inserted_count, unread_count, article_count))
+        Ok(Some(StoreParsedFeedResponse {
+            feed_id,
+            inserted_count,
+            parsed_item_count,
+            update_frequency_score,
+            unread_count,
+            article_count,
+            consecutive_failures: 0,
+            parser_path,
+            parity_gaps,
+        }))
     });
 
-    let (inserted_count, unread_count, article_count) = match result {
-        Ok(values) => values,
-        Err(error) => {
-            record(RobustnessCounter::StoreTransactionRollbacks);
-            return Err(error);
-        }
-    };
-
-    Ok(StoreParsedFeedResponse {
-        feed_id,
-        inserted_count,
-        parsed_item_count,
-        update_frequency_score,
-        unread_count,
-        article_count,
-        consecutive_failures: 0,
-        parser_path,
-        parity_gaps,
-    })
+    if result.is_err() {
+        record(RobustnessCounter::StoreTransactionRollbacks);
+    }
+    result
 }
 
-/// Parses on the blocking pool without the writer lock, then takes the writer
-/// only for the short per-feed transaction. Parse errors never touch the
-/// writer, and concurrent cycle feeds parse in parallel instead of
-/// serializing on the writer mutex.
+async fn parse_and_store_feed_content(
+    db: &DbState,
+    request: StoreParsedFeedRequest,
+    body_hash: Option<String>,
+) -> Result<Option<StoreParsedFeedResponse>, String> {
+    let prepared =
+        tauri::async_runtime::spawn_blocking(move || prepare_parsed_feed_content(request))
+            .await
+            .map_err(|error| format!("Feed parse task failed: {error}"))??;
+
+    let retention_db = db.clone();
+    db.write(move |connection| {
+        // Take the snapshot under the writer lock so a completed purge cannot
+        // race a refresh that was queued with an older retention cutoff.
+        let retention = retention_db.retention().snapshot();
+        write_prepared_feed_content(connection, prepared, &retention, body_hash.as_deref())
+    })
+    .await
+}
+
 pub async fn store_parsed_feed_content(
     db: &DbState,
     request: StoreParsedFeedRequest,
 ) -> Result<StoreParsedFeedResponse, String> {
-    let prepared = tauri::async_runtime::spawn_blocking(move || {
-        prepare_parsed_feed_content(request)
+    parse_and_store_feed_content(db, request, None)
+        .await?
+        .ok_or_else(|| "Feed no longer exists.".to_string())
+}
+
+/// Bump this version when decoding or parsing changes feed identity.
+fn body_fingerprint(text: &str, charset: &str) -> String {
+    const VERSION_PREFIX: &str = "v1:";
+    let mut hasher = Sha256::new();
+    hasher.update(VERSION_PREFIX.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(charset.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(text.as_bytes());
+    format!("{VERSION_PREFIX}{:x}", hasher.finalize())
+}
+
+pub(crate) struct NativeFeedStoreOutcome {
+    pub not_modified: bool,
+    pub inserted_count: i64,
+    pub counts: Option<(i64, i64)>,
+}
+
+impl NativeFeedStoreOutcome {
+    fn unchanged(counts: Option<(i64, i64)>) -> Self {
+        Self {
+            not_modified: true,
+            inserted_count: 0,
+            counts,
+        }
+    }
+}
+
+async fn store_unchanged_feed(
+    db: &DbState,
+    feed: FeedForExecution,
+    last_fetched: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    expected_hash: Option<String>,
+) -> Result<Option<(i64, i64)>, String> {
+    db.write(move |connection| {
+        with_savepoint(connection, "store_unchanged_feed", |connection| {
+            if expected_hash.is_none() {
+                // A 304 in flight across a clear or another fetch must not
+                // restore the validators from before that write.
+                let still_current: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM feeds WHERE id = ?1 AND url = ?2
+                      AND etag IS ?3 AND last_modified_header IS ?4 AND last_fetched IS ?5
+                      AND last_body_hash IS ?6)",
+                        rusqlite::params![
+                            feed.id,
+                            feed.url,
+                            feed.etag,
+                            feed.last_modified_header,
+                            feed.last_fetched,
+                            feed.last_body_hash
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| format!("Failed to check feed validators: {error}"))?;
+                if !still_current {
+                    return Ok(None);
+                }
+            }
+            write_success_metadata(
+                connection,
+                SuccessfulFetch {
+                    feed_id: &feed.id,
+                    feed_url: Some(&feed.url),
+                    last_fetched: &last_fetched,
+                    etag: etag.as_deref(),
+                    last_modified: last_modified.as_deref(),
+                    update_frequency_score: None,
+                    body_hash: None,
+                    expected_hash: expected_hash.as_deref(),
+                },
+            )
+        })
     })
     .await
-    .map_err(|error| format!("Feed parse task failed: {error}"))??;
-    let retention = db.retention().snapshot();
-    db.write(move |connection| write_prepared_feed_content(connection, prepared, &retention))
-        .await
+}
+
+/// Handle a native response while keeping hashing and parsing off the writer.
+pub(crate) async fn store_fetched_feed_content(
+    db: &DbState,
+    feed: &FeedForExecution,
+    network: FeedFetchWithCacheResponse,
+) -> Result<NativeFeedStoreOutcome, String> {
+    let last_fetched = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    if network.not_modified {
+        let counts = store_unchanged_feed(
+            db,
+            feed.clone(),
+            last_fetched,
+            network.etag,
+            network.last_modified,
+            None,
+        )
+        .await?;
+        return Ok(NativeFeedStoreOutcome::unchanged(counts));
+    }
+
+    let raw_text = network
+        .data
+        .ok_or_else(|| "Feed fetch returned empty body.".to_string())?;
+    let charset = network.effective_charset.unwrap_or("UTF-8");
+    let (raw_text, body_hash) = tauri::async_runtime::spawn_blocking(move || {
+        let hash = body_fingerprint(&raw_text, charset);
+        (raw_text, hash)
+    })
+    .await
+    .map_err(|error| format!("Feed fingerprint task failed: {error}"))?;
+
+    // A matching fingerprint also covers valid empty feeds. Clears invalidate
+    // it in the writer, and an inconsistent count forces a normal parse.
+    if feed.last_body_hash.as_deref() == Some(body_hash.as_str())
+        && (0..=feed.article_count).contains(&feed.unread_count)
+    {
+        let counts = store_unchanged_feed(
+            db,
+            feed.clone(),
+            last_fetched.clone(),
+            network.etag.clone(),
+            network.last_modified.clone(),
+            Some(body_hash.clone()),
+        )
+        .await?;
+        if counts.is_some() {
+            return Ok(NativeFeedStoreOutcome::unchanged(counts));
+        }
+    }
+
+    let request = StoreParsedFeedRequest {
+        feed_id: feed.id.clone(),
+        feed_url: feed.url.clone(),
+        raw_text,
+        feed_title: Some(feed.title.clone()),
+        feed_favicon: None,
+        feed_favicon_has_transparency: None,
+        feed_favicon_bg_light: None,
+        feed_favicon_bg_dark: None,
+        feed_image: None,
+        etag: network.etag,
+        last_modified: network.last_modified,
+        last_fetched: Some(last_fetched),
+        previous_update_frequency_score: Some(feed.update_frequency_score),
+    };
+    let stored = parse_and_store_feed_content(db, request, Some(body_hash)).await?;
+    Ok(match stored {
+        Some(stored) => NativeFeedStoreOutcome {
+            not_modified: false,
+            inserted_count: stored.inserted_count,
+            counts: Some((stored.article_count, stored.unread_count)),
+        },
+        None => NativeFeedStoreOutcome::unchanged(None),
+    })
 }
 
 fn derive_update_frequency_score(
@@ -270,7 +458,13 @@ mod tests {
         request: StoreParsedFeedRequest,
         retention: &RetentionState,
     ) -> Result<StoreParsedFeedResponse, String> {
-        write_prepared_feed_content(connection, prepare_parsed_feed_content(request)?, retention)
+        write_prepared_feed_content(
+            connection,
+            prepare_parsed_feed_content(request)?,
+            retention,
+            None,
+        )?
+        .ok_or_else(|| "Feed no longer exists.".to_string())
     }
 
     fn open_test_connection() -> Connection {
@@ -414,11 +608,217 @@ mod tests {
         };
 
         let first = store_parsed_feed_content(&connection, request.clone()).expect("first store");
+        connection.execute_batch(
+            "CREATE TRIGGER reject_recount BEFORE UPDATE OF unread_count, article_count ON feeds
+             BEGIN SELECT RAISE(ABORT, 'redundant recount'); END;",
+        ).unwrap();
         let second = store_parsed_feed_content(&connection, request).expect("second store");
 
         assert_eq!(first.inserted_count, 2);
         assert_eq!(second.inserted_count, 0);
         assert_eq!(second.article_count, 2);
+        assert_eq!(second.unread_count, 2);
+    }
+
+    fn execution_feed(db: &DbState) -> FeedForExecution {
+        db.with_writer(|connection| {
+            let mut feeds =
+                crate::db::feeds::get_feeds_for_execution_by_ids(connection, &["feed-1".into()])?;
+            Ok(feeds.remove("feed-1").expect("find execution row"))
+        })
+        .unwrap()
+    }
+
+    fn fetched_body(text: &str, etag: &str) -> FeedFetchWithCacheResponse {
+        FeedFetchWithCacheResponse {
+            data: Some(text.to_string()),
+            effective_charset: Some("UTF-8"),
+            etag: Some(etag.to_string()),
+            last_modified: None,
+            not_modified: false,
+            byte_length: None,
+            content_length_header: None,
+            fetch_duration_ms: None,
+            exceeded_soft_warn: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_200_short_circuits_parse_insert_and_recount() {
+        let connection = open_test_connection();
+        insert_test_feed(&connection, "feed-1", "https://example.com/rss.xml");
+        let db = DbState::for_tests(connection);
+        let first = store_fetched_feed_content(
+            &db,
+            &execution_feed(&db),
+            fetched_body(MINIMAL_RSS, "first"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.inserted_count, 2);
+        assert_eq!(first.counts, Some((2, 2)));
+        let stored = execution_feed(&db);
+        assert_eq!(
+            stored.last_body_hash.as_deref(),
+            Some(body_fingerprint(MINIMAL_RSS, "UTF-8").as_str())
+        );
+        assert_ne!(
+            stored.last_body_hash.as_deref(),
+            Some(body_fingerprint(MINIMAL_RSS, "Shift_JIS").as_str())
+        );
+        db.with_writer(|connection| {
+            connection.execute_batch(
+                "UPDATE feeds SET unread_count = 0, consecutive_failures = 3, last_failed_fetch_at = 'previous';
+                 CREATE TRIGGER reject_insert BEFORE INSERT ON articles
+                 BEGIN SELECT RAISE(ABORT, 'redundant insert'); END;
+                 CREATE TRIGGER reject_recount BEFORE UPDATE OF unread_count, article_count ON feeds
+                 BEGIN SELECT RAISE(ABORT, 'redundant recount'); END;",
+            ).unwrap();
+            Ok(())
+        }).unwrap();
+        let second = store_fetched_feed_content(&db, &stored, fetched_body(MINIMAL_RSS, "second"))
+            .await
+            .unwrap();
+        assert!(second.not_modified);
+        assert_eq!(second.inserted_count, 0);
+        assert_eq!(
+            second.counts,
+            Some((2, 0)),
+            "outcome uses committed counts, even with a stale execution row"
+        );
+        let updated = execution_feed(&db);
+        assert_eq!(updated.etag.as_deref(), Some("second"));
+        assert_eq!(updated.last_body_hash, stored.last_body_hash);
+        assert_eq!(updated.consecutive_failures, 0);
+        assert_eq!(updated.last_failed_fetch_at, None);
+
+        // With a seeded fingerprint, an unparsable body proves the parser was bypassed.
+        let invalid_xml = "not XML";
+        db.with_writer(|connection| {
+            connection
+                .execute(
+                    "UPDATE feeds SET last_body_hash = ?1",
+                    [body_fingerprint(invalid_xml, "UTF-8")],
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let unchanged = store_fetched_feed_content(
+            &db,
+            &execution_feed(&db),
+            fetched_body(invalid_xml, "seeded"),
+        )
+        .await
+        .unwrap();
+        assert!(unchanged.not_modified);
+    }
+
+    #[tokio::test]
+    async fn clearing_articles_or_changing_url_invalidates_native_fingerprint() {
+        let connection = open_test_connection();
+        insert_test_feed(&connection, "feed-1", "https://example.com/rss.xml");
+        let db = DbState::for_tests(connection);
+        store_fetched_feed_content(
+            &db,
+            &execution_feed(&db),
+            fetched_body(MINIMAL_RSS, "first"),
+        )
+        .await
+        .unwrap();
+        let before_clear = execution_feed(&db);
+        db.with_writer(|connection| {
+            crate::db::articles::delete_articles_by_feeds(connection, &["feed-1".into()])?;
+            Ok(())
+        })
+        .unwrap();
+        let cleared = execution_feed(&db);
+        assert_eq!(
+            (cleared.last_body_hash, cleared.etag, cleared.article_count),
+            (None, None, 0)
+        );
+
+        let mut stale_304 = fetched_body(MINIMAL_RSS, "first");
+        stale_304.data = None;
+        stale_304.not_modified = true;
+        store_fetched_feed_content(&db, &before_clear, stale_304)
+            .await
+            .unwrap();
+        assert_eq!(
+            execution_feed(&db).etag,
+            None,
+            "304 must not restore validators after a clear"
+        );
+        let restored =
+            store_fetched_feed_content(&db, &before_clear, fetched_body(MINIMAL_RSS, "second"))
+                .await
+                .unwrap();
+        assert!(
+            !restored.not_modified,
+            "body match from before the clear is stale"
+        );
+        assert_eq!(restored.inserted_count, 2);
+
+        let before_url_change = execution_feed(&db);
+        db.with_writer(|connection| {
+            let update = serde_json::from_str(r#"{"url":"https://example.com/new.xml"}"#).unwrap();
+            crate::db::feeds::update_feed(connection, "feed-1", update)
+        })
+        .unwrap();
+        let renamed = execution_feed(&db);
+        assert_eq!((renamed.last_body_hash, renamed.etag), (None, None));
+        store_fetched_feed_content(
+            &db,
+            &before_url_change,
+            fetched_body(MINIMAL_RSS, "old-url"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(execution_feed(&db).last_body_hash, None);
+    }
+
+    #[test]
+    fn live_feed_articles_resolve_favicon_without_persisting_a_copy() {
+        use crate::db::articles::{query_articles, ArticleQueryRequest};
+
+        let connection = open_test_connection();
+        insert_test_feed(&connection, "feed-1", "https://example.com/rss.xml");
+        let icon = "data:image/png;base64,YWJj";
+        connection
+            .execute("UPDATE feeds SET favicon = ?1", [icon])
+            .unwrap();
+        let mut request = minimal_request("feed-1", None);
+        request.feed_favicon = Some(icon.to_string());
+        store_parsed_feed_content(&connection, request).unwrap();
+
+        let copied: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE feed_favicon IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(copied, 0);
+        let result = query_articles(
+            &connection,
+            ArticleQueryRequest {
+                feed_id: Some("feed-1".to_string()),
+                ..ArticleQueryRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.articles.len(), 2);
+        assert!(result
+            .articles
+            .iter()
+            .all(|article| article.feed_favicon.is_none()));
+        assert_eq!(
+            result
+                .feed_meta_by_id
+                .get("feed-1")
+                .and_then(|metadata| metadata.favicon.as_deref()),
+            Some(icon)
+        );
     }
 
     #[test]
@@ -533,6 +933,87 @@ mod tests {
             )
             .expect("count mappings");
         assert_eq!(mapping_count, 2);
+    }
+
+    #[test]
+    fn changed_body_skips_existing_links_and_rolls_back_new_links_with_the_fingerprint() {
+        let connection = open_test_connection();
+        insert_test_feed(&connection, "feed-1", "https://example.com/rss.xml");
+        insert_test_feed(&connection, "other", "https://example.com/other.xml");
+
+        let first = minimal_request("feed-1", Some("old-etag"));
+        let old_hash = body_fingerprint(&first.raw_text, "UTF-8");
+        write_prepared_feed_content(
+            &connection,
+            prepare_parsed_feed_content(first).unwrap(),
+            &RetentionState::default(),
+            Some(&old_hash),
+        )
+        .unwrap()
+        .unwrap();
+        let shared = r#"<item><title>Shared</title><link>https://example.com/shared</link>
+            <pubDate>Thu, 18 Jun 2026 12:00:00 GMT</pubDate></item>"#;
+        let make_rss = |items: &str| {
+            format!("<rss version='2.0'><channel><title>Feed</title>{items}</channel></rss>")
+        };
+        let mut other = minimal_request("other", None);
+        other.feed_url = "https://example.com/other.xml".to_string();
+        other.raw_text = make_rss(shared);
+        store_parsed_feed_content(&connection, other).unwrap();
+
+        let new_item = r#"<item><title>New</title><link>https://example.com/new</link>
+            <pubDate>Fri, 19 Jun 2026 12:00:00 GMT</pubDate></item>"#;
+        let old_items = &MINIMAL_RSS
+            [MINIMAL_RSS.find("<item>").unwrap()..MINIMAL_RSS.find("</channel>").unwrap()];
+        let mut changed = minimal_request("feed-1", Some("new-etag"));
+        changed.raw_text = make_rss(&format!("{}{shared}{new_item}", old_items.repeat(30)));
+        let new_hash = body_fingerprint(&changed.raw_text, "UTF-8");
+        let prepared = prepare_parsed_feed_content(changed).unwrap();
+        let expected_score = prepared.update_frequency_score;
+
+        connection.execute_batch(
+            "CREATE TRIGGER reject_existing BEFORE INSERT ON articles
+             WHEN EXISTS (SELECT 1 FROM article_feed_items WHERE feed_id = 'feed-1' AND article_hash = new.hash)
+             BEGIN SELECT RAISE(ABORT, 'attempted duplicate insert'); END;
+             CREATE TRIGGER reject_count_sync BEFORE UPDATE OF article_count ON feeds
+             BEGIN SELECT RAISE(ABORT, 'injected count failure'); END;",
+        ).unwrap();
+        let attempt = |prepared| {
+            write_prepared_feed_content(
+                &connection,
+                prepared,
+                &RetentionState::default(),
+                Some(&new_hash),
+            )
+        };
+        assert!(attempt(prepared.clone())
+            .unwrap_err()
+            .contains("injected count failure"));
+        let (etag, hash, count): (String, String, i64) = connection
+            .query_row(
+                "SELECT etag, last_body_hash, article_count FROM feeds WHERE id = 'feed-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (etag.as_str(), hash.as_str(), count),
+            ("old-etag", old_hash.as_str(), 2)
+        );
+
+        connection
+            .execute_batch("DROP TRIGGER reject_count_sync")
+            .unwrap();
+        let stored = attempt(prepared).unwrap().unwrap();
+        assert_eq!(stored.inserted_count, 2);
+        assert_eq!(stored.article_count, 4);
+        assert_eq!(stored.update_frequency_score, expected_score);
+        let shared_memberships: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM article_feed_items
+             WHERE article_hash = (SELECT hash FROM articles WHERE link = 'https://example.com/shared')", [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(shared_memberships, 2);
     }
 
     fn minimal_request(feed_id: &str, etag: Option<&str>) -> StoreParsedFeedRequest {

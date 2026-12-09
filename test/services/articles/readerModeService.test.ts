@@ -99,6 +99,23 @@ describe("readerModeService", () => {
 
     const ARTICLE_HTML = `<html><body><article><h1>Title</h1>${"<p>Some readable article text that goes on for a while.</p>".repeat(8)}</article></body></html>`;
 
+    it("skips parsing and caching a response that arrives after cancellation", async () => {
+      let resolveFetch!: (value: { html: string; resourceType: string }) => void;
+      mockFetchHtmlSafe.mockReturnValue(new Promise((resolve) => { resolveFetch = resolve; }));
+      const { readerModeService } = await import("@/services/articles/readerModeService");
+      const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
+      const controller = new AbortController();
+      const url = "https://example.com/superseded";
+      const pending = readerModeService.fetchAndParse(url, { signal: controller.signal });
+      controller.abort();
+      await expect(pending).resolves.toEqual({ success: false });
+      resolveFetch({ html: ARTICLE_HTML, resourceType: "html" });
+      await Promise.resolve();
+      expect(parser).not.toHaveBeenCalled();
+      expect(readerModeService.getCached(url)).toBeNull();
+      parser.mockRestore();
+    });
+
     it.each([
       [403, "blocked"],
       [401, "blocked"],

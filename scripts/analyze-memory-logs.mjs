@@ -20,7 +20,7 @@ const DEFAULT_LOGS_DIR = path.join(
   "logs",
 );
 
-const RESOURCE_LINE = /\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)\].*totalMemoryMb=([\d.]+) nativeMemoryMb=([\d.]+) webkitMemoryMb=([\d.]+)/;
+const RESOURCE_LINE = /\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)\].*totalMemoryMb=(-?\d+(?:\.\d+)?) nativeMemoryMb=(-?\d+(?:\.\d+)?) webkitMemoryMb=(-?\d+(?:\.\d+)?)/;
 const APP_TS = /^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:([+-]\d{2}:\d{2})|Z)\]/;
 
 function expandHome(input) {

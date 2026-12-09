@@ -26,7 +26,7 @@ describe("background refresh list cap", () => {
     const result = capBackgroundRefreshList(fresh, loaded, { hidden: false, atTop: true, previousLength: 300, pageSize: 100 });
     expect(result.list).toHaveLength(305);
     expect(result.list[0].hash).toBe("new0");
-    expect(backgroundRefreshQueryCount({ hidden: false, atTop: true, previousLength: 300, pageSize: 100 })).toBe(300);
+    expect(backgroundRefreshQueryCount({ hidden: false, atTop: true, previousLength: 300, pageSize: 100 })).toBe(200);
   });
 
   it("hidden at the top keeps only the first page, however many cycles run", () => {

@@ -86,7 +86,6 @@ vi.mock('@/services/articles/articleConverter', () => ({
 vi.mock('@/services/saved/savedArticlesService', () => ({
   savedArticlesService: {
     querySavedViewArticles: vi.fn(),
-    enrichSavedViewArticlesMeta: vi.fn(),
     getSavedViewArticle: vi.fn(),
   },
 }));
@@ -190,9 +189,6 @@ describe('FeedContext assistant library changes', () => {
     (feedsFetcher.fetchFeedNetworkWithCache as vi.Mock).mockReset().mockResolvedValue(feedNetworkDataResult());
     (convertFeedItemsToArticles as vi.Mock).mockReset().mockResolvedValue([]);
     (savedArticlesService.querySavedViewArticles as vi.Mock).mockReset().mockResolvedValue({ articles: [], total: 0 });
-    (savedArticlesService.enrichSavedViewArticlesMeta as vi.Mock).mockReset().mockImplementation(
-      (articles: Article[]) => Promise.resolve(articles),
-    );
     (tagsManager.getFeedsByTag as vi.Mock).mockReset().mockResolvedValue([]);
 
     container = document.createElement('div');
@@ -313,6 +309,7 @@ describe('FeedContext assistant library changes', () => {
 
     await waitForExpectation(() => {
       expect(latestContext!.articles.map((article) => article.hash)).toEqual(['hash-new', 'hash-s1']);
+      expect(latestContext!.articles[0]?.content).toBe('');
     });
     expect(latestContext!.articlesTotalCount).toBe(2);
     expect(savedArticlesService.getSavedViewArticle).toHaveBeenCalledWith('s-new');

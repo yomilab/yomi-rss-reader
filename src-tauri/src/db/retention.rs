@@ -314,13 +314,18 @@ pub fn run_retention(
 pub fn spawn_retention_loop(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(INITIAL_DELAY).await;
+        let mut delay = INITIAL_DELAY;
         loop {
+            tokio::time::sleep(delay).await;
+            delay = CHECK_INTERVAL;
             let retention = app
                 .try_state::<std::sync::Arc<SettingsState>>()
                 .and_then(|settings| settings.snapshot().ok())
                 .map(|settings| settings.article_retention)
                 .unwrap_or_default();
+            if retention == ArticleRetention::Never {
+                continue;
+            }
             if let Some(db) = app.try_state::<DbState>().map(|state| state.inner().clone()) {
                 let result = tauri::async_runtime::spawn_blocking(move || {
                     run_retention(&db, retention, Utc::now())
@@ -335,7 +340,6 @@ pub fn spawn_retention_loop(app: &AppHandle) {
                     _ => {}
                 }
             }
-            tokio::time::sleep(CHECK_INTERVAL).await;
         }
     });
 }

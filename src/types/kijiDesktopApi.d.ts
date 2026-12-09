@@ -1,5 +1,6 @@
 import type { Article } from '@/types/article';
 import type { LogEntryInput } from '@/services/logger';
+import type { DiagnosticsContract } from '@/lib/tauriClient/contracts';
 import type { AppMenuCommand, AppMenuState } from '@/types/appMenu';
 import type { ManageFeedsTarget } from '@/types/manageFeeds';
 import type {
@@ -88,7 +89,9 @@ export interface KijiDesktopAPI {
   storageGetAllKeys: () => Promise<string[]>;
   logEntry: (entry: LogEntryInput) => Promise<void>;
   getLogsPath: () => Promise<string>;
-  perfSnapshot: () => Promise<any>;
+  perfSnapshot: (
+    request?: DiagnosticsContract['performanceSnapshot']['request'],
+  ) => Promise<DiagnosticsContract['performanceSnapshot']['response']>;
   exportDiagnostics: () => Promise<{ canceled: boolean; filePath?: string }>;
   getSystemAccentColor: () => Promise<string | null>;
   onSystemAccentColorChanged: (callback: (color: string) => void) => void;

@@ -1,6 +1,5 @@
-import { prepareArticleForList } from '@/services/articles/articleListMemory';
-import { savedArticlesManager } from '@/services/articles/savedArticlesManager';
-import * as articleStore from '@/stores/articleStore';
+import { slimArticleForList } from '@/services/articles/articleListMemory';
+import { savedArticlesManager, type SavedArticleCursor } from '@/services/articles/savedArticlesManager';
 import type { Article, SavedArticle } from '@/types/article';
 import { savedArticlesSyncEventBus } from '@/services/saved/sync/savedArticlesSyncEventBus';
 
@@ -9,8 +8,7 @@ class SavedArticlesService {
    * Load articles for Saved smart view from saved storage only.
    */
   async getSavedViewArticles(): Promise<Article[]> {
-    const savedArticles = await savedArticlesManager.getAllSavedArticles();
-    return savedArticles.map((savedArticle) => this.toListArticle(savedArticle));
+    return (await this.querySavedViewArticles()).articles;
   }
 
   /**
@@ -22,13 +20,15 @@ class SavedArticlesService {
     searchText?: string,
     includeTotal?: boolean,
     searchEpoch?: string,
-  ): Promise<{ articles: Article[], total: number, cancelled?: boolean }> {
+    cursor?: SavedArticleCursor,
+  ) {
     const result = await savedArticlesManager.querySavedArticles(
       limit,
       offset,
       searchText,
       includeTotal,
       searchEpoch,
+      cursor,
     );
     return {
       articles: result.articles.map((savedArticle) => {
@@ -38,81 +38,10 @@ class SavedArticlesService {
       }),
       total: result.total,
       cancelled: result.cancelled,
+      hasMore: result.hasMore,
+      nextCursorDate: result.nextCursorDate,
+      nextCursorId: result.nextCursorId,
     };
-  }
-
-  /**
-   * Enrichment of saved list rows with optional feed metadata (title/favicon) when available.
-
-   * Now reads from SQLite instead of loading entire feed article JSON blobs.
-   */
-  async enrichSavedViewArticlesMeta(items: Article[]): Promise<Article[]> {
-    if (items.length === 0) return items;
-
-    const hashesToHydrate = items
-      .filter((item) => item.isFeedLinked && item.feedId && item.feedId !== 'saved' && item.feedId !== 'clipboard')
-      .map((item) => item.hash);
-
-    if (hashesToHydrate.length === 0) return items;
-
-    // Fetch matching articles from SQLite by hash (fast indexed lookup)
-    const matchMap = new Map<string, Article>();
-    for (const hash of hashesToHydrate) {
-      const match = await articleStore.getByHash(hash);
-      if (match) matchMap.set(hash, match);
-    }
-
-    return items.map((item) => {
-      if (!item.isFeedLinked || !item.feedId || item.feedId === 'saved' || item.feedId === 'clipboard') {
-        return item;
-      }
-
-      const match = matchMap.get(item.hash);
-      if (!match) return item;
-
-      const feedTitle = item.feedTitle || match.feedTitle;
-      const feedFavicon = item.feedFavicon || match.feedFavicon;
-      const feedFaviconHasTransparency = item.feedFaviconHasTransparency ?? match.feedFaviconHasTransparency;
-      const feedFaviconBgLight = item.feedFaviconBgLight ?? match.feedFaviconBgLight;
-      const feedFaviconBgDark = item.feedFaviconBgDark ?? match.feedFaviconBgDark;
-      const publishedDate = item.publishedDate || match.publishedDate;
-      const previewImage = item.previewImage || match.previewImage;
-      const enclosures = item.enclosures?.length ? item.enclosures : match.enclosures;
-      const duration = item.duration ?? match.duration;
-      const episodeNumber = item.episodeNumber ?? match.episodeNumber;
-      const seasonNumber = item.seasonNumber ?? match.seasonNumber;
-
-      if (
-        feedTitle === item.feedTitle
-        && feedFavicon === item.feedFavicon
-        && feedFaviconHasTransparency === item.feedFaviconHasTransparency
-        && feedFaviconBgLight === item.feedFaviconBgLight
-        && feedFaviconBgDark === item.feedFaviconBgDark
-        && publishedDate === item.publishedDate
-        && previewImage === item.previewImage
-        && enclosures === item.enclosures
-        && duration === item.duration
-        && episodeNumber === item.episodeNumber
-        && seasonNumber === item.seasonNumber
-      ) {
-        return item;
-      }
-
-      return {
-        ...item,
-        feedTitle,
-        feedFavicon,
-        feedFaviconHasTransparency,
-        feedFaviconBgLight,
-        feedFaviconBgDark,
-        publishedDate,
-        previewImage,
-        enclosures,
-        duration,
-        episodeNumber,
-        seasonNumber,
-      };
-    });
   }
 
   async saveArticle(article: Article): Promise<SavedArticle> {
@@ -153,11 +82,11 @@ class SavedArticlesService {
   private toListArticle(savedArticle: SavedArticle): Article {
     const isFeedLinked = !!savedArticle.feedId && savedArticle.feedId !== 'clipboard' && savedArticle.feedId !== 'saved';
 
-    return prepareArticleForList({
+    return slimArticleForList({
       hash: savedArticle.articleHash,
       title: savedArticle.title,
       description: savedArticle.description,
-      content: savedArticle.content,
+      content: '',
       link: savedArticle.link,
       author: savedArticle.author,
       publishedDate: savedArticle.publishedDate,
@@ -165,10 +94,18 @@ class SavedArticlesService {
       feedId: savedArticle.feedId || 'saved',
       feedUrl: savedArticle.feedUrl || savedArticle.link || '',
       feedTitle: savedArticle.feedTitle,
+      feedEmoji: savedArticle.feedEmoji,
+      feedFaviconStored: savedArticle.feedFaviconStored,
+      feedFaviconColor: savedArticle.feedFaviconColor,
       feedFavicon: savedArticle.feedFavicon,
       feedFaviconHasTransparency: savedArticle.feedFaviconHasTransparency,
       feedFaviconBgLight: savedArticle.feedFaviconBgLight,
       feedFaviconBgDark: savedArticle.feedFaviconBgDark,
+      feedImage: savedArticle.feedImage,
+      leadImage: savedArticle.leadImage,
+      audioUrl: savedArticle.audioUrl,
+      audioMimeType: savedArticle.audioMimeType,
+      audioDuration: savedArticle.audioDuration,
       previewImage: savedArticle.previewImage,
       enclosures: savedArticle.enclosures,
       duration: savedArticle.duration,

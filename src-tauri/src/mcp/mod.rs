@@ -100,6 +100,7 @@ pub struct AssistantState {
     generation: AtomicU64,
     status: Mutex<ListenerStatus>,
     current_notify_pending: AtomicBool,
+    library_subscriptions_changed: Notify,
     app: Mutex<Option<AppHandle>>,
 }
 
@@ -160,6 +161,7 @@ impl AssistantState {
             generation: AtomicU64::new(0),
             status: Mutex::new(ListenerStatus { local: ListenerState::Off, http: ListenerState::Off }),
             current_notify_pending: AtomicBool::new(false),
+            library_subscriptions_changed: Notify::new(),
             app: Mutex::new(None),
         }))
     }
@@ -439,8 +441,13 @@ impl AssistantState {
     }
 
     pub(crate) fn unregister_session(&self, id: u64) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.remove(&id);
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut sessions| sessions.remove(&id));
+        if removed.as_ref().is_some_and(has_library_subscription) {
+            self.library_subscriptions_changed.notify_one();
         }
     }
 
@@ -453,10 +460,14 @@ impl AssistantState {
 
     fn close_all_sessions(&self) {
         if let Ok(mut sessions) = self.sessions.lock() {
+            let had_library_subscribers = sessions.values().any(has_library_subscription);
             for entry in sessions.values() {
                 entry.close.notify_one();
             }
             sessions.clear();
+            if had_library_subscribers {
+                self.library_subscriptions_changed.notify_one();
+            }
         }
     }
 
@@ -500,7 +511,12 @@ impl AssistantState {
         match result {
             Ok((response, updated)) => {
                 if let Ok(mut guard) = session.lock() {
+                    let was_subscribed = is_library_subscriber(&guard);
+                    let is_subscribed = is_library_subscriber(&updated);
                     *guard = updated;
+                    if was_subscribed != is_subscribed {
+                        self.library_subscriptions_changed.notify_one();
+                    }
                 }
                 response
             }
@@ -606,16 +622,7 @@ impl AssistantState {
     fn has_library_subscriptions(&self) -> bool {
         self.sessions
             .lock()
-            .map(|sessions| {
-                sessions.values().any(|entry| {
-                    entry.notifier.is_some()
-                        && entry
-                            .session
-                            .lock()
-                            .map(|session| session.subscriptions.iter().any(|uri| uri != CURRENT_ARTICLE_URI))
-                            .unwrap_or(false)
-                })
-            })
+            .map(|sessions| sessions.values().any(has_library_subscription))
             .unwrap_or(false)
     }
 
@@ -641,6 +648,17 @@ impl AssistantState {
     }
 }
 
+fn is_library_subscriber(session: &Session) -> bool {
+    session.can_push && session.subscriptions.iter().any(|uri| uri != CURRENT_ARTICLE_URI)
+}
+
+fn has_library_subscription(entry: &SessionEntry) -> bool {
+    entry
+        .session
+        .lock()
+        .is_ok_and(|session| is_library_subscriber(&session))
+}
+
 /// Polls for new articles / saved items while someone subscribes to library
 /// resources, so refresh code paths stay untouched.
 fn spawn_library_watch(
@@ -649,13 +667,27 @@ fn spawn_library_watch(
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut last: Option<(i64, i64)> = None;
+        let mut next_poll = None;
         loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                _ = tokio::time::sleep(LIBRARY_POLL_INTERVAL) => {}
-            }
             if !state.has_library_subscriptions() {
                 last = None;
+                next_poll = None;
+                // notify_one keeps a permit if a subscription arrives between
+                // the check and the wait. No timer is armed while idle.
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = state.library_subscriptions_changed.notified() => {}
+                }
+                continue;
+            }
+            let deadline = next_poll.unwrap_or_else(tokio::time::Instant::now);
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                _ = state.library_subscriptions_changed.notified() => continue,
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+            if !state.has_library_subscriptions() {
                 continue;
             }
             let marker = state
@@ -670,6 +702,7 @@ fn spawn_library_watch(
                     .map_err(|error| error.to_string())
                 })
                 .await;
+            next_poll = Some(tokio::time::Instant::now() + LIBRARY_POLL_INTERVAL);
             let Ok(marker) = marker else { continue };
             if last.is_some() && last != Some(marker) {
                 state.send_resource_updates(|uri| uri != CURRENT_ARTICLE_URI);
@@ -835,6 +868,41 @@ mod tests {
             .handle(&session, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn library_push_subscriptions_signal_the_watcher_only_when_demand_changes() {
+        let state = state();
+        state.settings.lock().unwrap().enabled = true;
+        let (sender, _receiver) = mpsc::channel(1);
+        let (id, session, _) = state.register_session(TransportKind::Local, Some(sender));
+        let request = |method: &str, uri: &str| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": { "uri": uri }})
+        };
+        state
+            .handle(&session, request("resources/subscribe", CURRENT_ARTICLE_URI))
+            .await
+            .unwrap();
+        assert!(!state.has_library_subscriptions());
+        let wait_for_signal = || {
+            tokio::time::timeout(Duration::ZERO, state.library_subscriptions_changed.notified())
+        };
+        assert!(wait_for_signal().await.is_err());
+
+        let library_uri = "kiji://library";
+        state.handle(&session, request("resources/subscribe", library_uri)).await.unwrap();
+        assert!(state.has_library_subscriptions());
+        wait_for_signal().await.unwrap();
+
+        state.handle(&session, request("resources/unsubscribe", library_uri)).await.unwrap();
+        assert!(!state.has_library_subscriptions());
+        wait_for_signal().await.unwrap();
+
+        state.handle(&session, request("resources/subscribe", library_uri)).await.unwrap();
+        wait_for_signal().await.unwrap();
+        state.unregister_session(id);
+        assert!(!state.has_library_subscriptions());
+        wait_for_signal().await.unwrap();
     }
 
     #[tokio::test]

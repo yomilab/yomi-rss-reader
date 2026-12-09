@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import EditOutlined from '@mui/icons-material/EditOutlined';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { EditOutlined } from '@/components/common/Icons';
 import { feedsManager } from '@/services/feeds/feedsManager';
 import { getAllFeedMetadataCached } from '@/services/feeds/feedMetadataCache';
 import {
@@ -20,7 +20,6 @@ import {
   useUnstationedReorderedMutation,
 } from '@/hooks/useFeedLibraryMutation';
 import { feedLibraryMutationBus } from '@/services/ui/feedLibraryMutationBus';
-import { AddFeedModal } from './AddFeedModal';
 import { TagEditModal } from './TagEditModal';
 import { useFeedFaviconRefreshed, useFeedNavigation, useFeedUIActions } from '@/contexts/FeedContext';
 import { openManageFeedsWindow } from '@/services/ui/openManageFeedsWindow';
@@ -32,6 +31,8 @@ import { mergeUnstationedSortIntoFeeds } from '@/services/feeds/libraryRank';
 import { useSidebarReorder } from './useSidebarReorder';
 import { sidebarRowLabel } from './sidebarKeyboardNav';
 import './FeedList.css';
+
+const AddFeedModal = lazy(() => import('./AddFeedModal').then(({ AddFeedModal }) => ({ default: AddFeedModal })));
 
 interface Feed {
   id: string;
@@ -136,7 +137,8 @@ const FeedListItem = React.memo<FeedListItemProps>(({
   );
 });
 
-export const FeedList: React.FC<FeedListProps> = ({ showAddModal, onCloseAddModal }) => {
+export const FeedList = React.memo(function FeedList({ showAddModal, onCloseAddModal }: FeedListProps) {
+  const [hasOpenedAddFeed, setHasOpenedAddFeed] = useState(false);
   const [feeds, setFeeds] = useState<Feed[]>([]);
   const lastAppliedUnstationedHydrateRevision = useRef(0);
   const [tagEditFeedId, setTagEditFeedId] = useState<string | null>(null);
@@ -151,6 +153,10 @@ export const FeedList: React.FC<FeedListProps> = ({ showAddModal, onCloseAddModa
   const deletedStation = useStationDeletedMutation();
   const unstationedReordered = useUnstationedReorderedMutation();
   const unstationedHydrated = useUnstationedHydratedMutation();
+
+  useEffect(() => {
+    if (showAddModal) setHasOpenedAddFeed(true);
+  }, [showAddModal]);
 
   const sortUntaggedFeeds = useCallback((feedList: Feed[]) => (
     [...feedList].sort((a, b) => {
@@ -310,21 +316,15 @@ export const FeedList: React.FC<FeedListProps> = ({ showAddModal, onCloseAddModa
     if (!feedsCountsUpdated) return;
 
     setFeeds((current) => {
-      let changed = false;
-      const nextFeeds = [...current];
-      for (const feedCounts of feedsCountsUpdated.feeds) {
-        const index = nextFeeds.findIndex((feed) => feed.id === feedCounts.id);
-        if (index < 0) {
-          continue;
-        }
-        changed = true;
-        nextFeeds[index] = {
-          ...nextFeeds[index],
-          unreadCount: feedCounts.unreadCount,
-          articleCount: feedCounts.articleCount,
-        };
-      }
-      return changed ? nextFeeds : current;
+      const countsById = new Map(feedsCountsUpdated.feeds.map((counts) => [counts.id, counts]));
+      let nextFeeds = current;
+      current.forEach((feed, index) => {
+        const counts = countsById.get(feed.id);
+        if (!counts || (feed.unreadCount === counts.unreadCount && feed.articleCount === counts.articleCount)) return;
+        if (nextFeeds === current) nextFeeds = current.slice();
+        nextFeeds[index] = { ...feed, unreadCount: counts.unreadCount, articleCount: counts.articleCount };
+      });
+      return nextFeeds;
     });
   }, [feedsCountsUpdated]);
 
@@ -479,11 +479,15 @@ export const FeedList: React.FC<FeedListProps> = ({ showAddModal, onCloseAddModa
           )}
       </div>
 
-      <AddFeedModal
-        isOpen={showAddModal}
-        onClose={onCloseAddModal}
-        onFeedAdded={handleFeedAdded}
-      />
+      {(showAddModal || hasOpenedAddFeed) && (
+        <Suspense fallback={null}>
+          <AddFeedModal
+            isOpen={showAddModal}
+            onClose={onCloseAddModal}
+            onFeedAdded={handleFeedAdded}
+          />
+        </Suspense>
+      )}
 
       {tagEditFeedId && (
         <TagEditModal
@@ -522,4 +526,4 @@ export const FeedList: React.FC<FeedListProps> = ({ showAddModal, onCloseAddModa
       </Modal>
     </>
   );
-};
+});

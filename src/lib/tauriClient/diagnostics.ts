@@ -13,11 +13,12 @@ export async function logGetPath(): Promise<DiagnosticsContract["logGetPath"]["r
   return invokeContract<DiagnosticsContract["logGetPath"]>("diagnostics_log_get_path");
 }
 
-export async function performanceSnapshot(): Promise<
-  DiagnosticsContract["performanceSnapshot"]["response"]
-> {
+export async function performanceSnapshot(
+  request?: DiagnosticsContract["performanceSnapshot"]["request"],
+): Promise<DiagnosticsContract["performanceSnapshot"]["response"]> {
   return invokeContract<DiagnosticsContract["performanceSnapshot"]>(
     "diagnostics_performance_snapshot",
+    request,
   );
 }
 

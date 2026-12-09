@@ -33,8 +33,8 @@ const overlay = vi.hoisted(() => ({
 }));
 
 vi.mock('@/contexts/FeedContext', () => ({
-  useFeedCollectionArticles: () => ({ articles: [{ hash: 'hash-a' }, { hash: 'hash-b' }] }),
-  useFeedOverlay: () => overlay,
+  useFeedArticleAvailable: (hash?: string) => hash === undefined ? undefined : hash === 'hash-a' || hash === 'hash-b',
+  useFeedOverlayActions: () => overlay,
 }));
 
 import { MiniPlayer } from '@/components/common/MiniPlayer/MiniPlayer';

@@ -1,17 +1,19 @@
 import {
   backgroundRefreshQueryCount,
+  canMergeBackgroundRefreshPage,
   capBackgroundRefreshList,
+  fullBackgroundRefreshQueryCount,
   isDocumentHidden,
 } from '@/services/articles/backgroundRefreshListCap';
-import React, { createContext, useContext, useCallback, ReactNode, useTransition, useRef, useReducer, useMemo } from 'react';
+import React, { createContext, useContext, useCallback, ReactNode, useTransition, useRef, useReducer, useMemo, useState, useSyncExternalStore } from 'react';
 import { feedsFetcher } from '@/services/feeds/feedsFetcher';
 import { storeParsedFeedContent } from '@/services/feeds/feedRefreshPipeline';
 import { feedsManager } from '@/services/feeds/feedsManager';
 import { tagsManager } from '@/services/tags/tagsManager';
 import { savedArticlesService } from '@/services/saved/savedArticlesService';
+import { slimArticleForList } from '@/services/articles/articleListMemory';
 import * as articleStore from '@/stores/articleStore';
 import { mergeUniqueArticlesByHash } from '@/services/articles/mergeUniqueArticlesByHash';
-import { getInternedFeedMetadataCount } from '@/services/articles/articleListMemory';
 import {
   articleListHasMore,
   resolveDeferredPageTotal,
@@ -36,7 +38,7 @@ import {
   seedTagFeedIdsCache,
 } from '@/services/tags/tagFeedIdsCache';
 import type { Article } from '@/types/article';
-import type { ArticleQuery } from '@/types/articleQuery';
+import type { ArticleQuery, ArticleQueryResult } from '@/types/articleQuery';
 import { FEED_FETCH_COOLDOWN_MS, isLibrarySmartViewId } from '@/constants';
 import { maybeRefreshFavicon } from '@/services/favicons/faviconRefreshService';
 import { getFeedRefreshBlock } from '@/services/feeds/feedRefreshPolicy';
@@ -45,10 +47,10 @@ import { logger } from '@/services/logger';
 import { debugOnly } from '@/services/system/env';
 import { getE2eConfig, writeE2eEvent } from '@/services/e2e/e2eHarness';
 import { storage } from '@/services/storage/storageFactory';
-import { useDependencyEffect, useMountEffect } from '@/hooks/useLifecycleEffects';
+import { useDependencyEffect, useLayoutDependencyEffect, useMountEffect } from '@/hooks/useLifecycleEffects';
 import { opmlWorkflowService } from '@/services/feeds/opmlWorkflowService';
 import { feedScheduler } from '@/services/scheduler/feedSchedulerService';
-import { isNativeFeedIngestionEnabled } from '@/services/scheduler/nativeSchedulerCycle';
+import { getCommittedFeedCounts, isNativeFeedIngestionEnabled } from '@/services/scheduler/nativeSchedulerCycle';
 import { runNativeFeedRefresh } from '@/services/scheduler/nativeFeedRefresh';
 import {
   estimateSerializedArticleListKb,
@@ -68,10 +70,10 @@ import {
 } from '@/services/performance/sidebarSwitchTrace';
 import { sourceSelectionBus } from '@/services/feeds/sourceSelectionBus';
 import {
-  cancelSourceSelectionRefreshSchedule,
   scheduleSourceRefreshAfterPaint,
   waitForArticleListPaintGate,
 } from '@/services/feeds/sourceSelectionPaintGate';
+import { waitForAnimationFrames } from '@/utils/waitForAnimationFrames';
 import {
   LARGE_STATION_FEED_THRESHOLD,
   STATION_SWITCH_FOREGROUND_REFRESH_CAP,
@@ -90,7 +92,7 @@ const ARTICLE_LIST_LOAD_MORE_LIMIT = 100;
 const SOURCE_ARTICLE_SNAPSHOT_CACHE_MAX_ENTRIES = 8;
 const SOURCE_ARTICLE_SNAPSHOT_MAX_ROWS = 500;
 const STATION_REFRESH_WORKER_COUNT = 4;
-const STATION_REFRESH_UI_BUDGET_POLL_MS = 50;
+const STATION_REFRESH_UI_DEADLINE_MS = 500;
 const SCHEDULER_UI_BATCH_DELAY_MS = 250;
 const BACKGROUND_REFRESH_SCROLL_IDLE_DELAY_MS = 450;
 /** After rapid station hops, retry cold-switch SQLite if skeleton is still up. */
@@ -172,7 +174,13 @@ const getArticlePaginationCursor = (
     };
   }
 
-  const effectiveDate = article.publishedDate || article.fetchedDate;
+  if (article.listSortDate !== undefined) {
+    return { effectiveDate: article.listSortDate, hash: article.hash };
+  }
+
+  const effectiveDate = sort?.field === 'fetchedDate'
+    ? article.fetchedDate
+    : article.publishedDate || article.fetchedDate;
   return effectiveDate ? { effectiveDate, hash: article.hash } : undefined;
 };
 
@@ -195,39 +203,13 @@ const getPerformanceTimeMs = (): number => {
 /** Cap on a frame yield: WebKit suspends rAF for an occluded window. */
 const ARTICLE_LIST_FRAME_YIELD_MAX_WAIT_MS = 100;
 
-const yieldToArticleListPrefetchFrame = async (): Promise<void> => {
-  await new Promise<void>((resolve) => {
-    // A hidden window never paints: waiting for a frame only adds 100 ms and
-    // a misleading frameYield.timeout event (Yomi Reader kept running in background).
-    if (typeof window.requestAnimationFrame !== 'function' || isDocumentHidden()) {
-      window.setTimeout(resolve, 0);
-      return;
-    }
-
-    // An occluded window that still reports visible never paints, so a bare
-    // rAF wait stalled station refresh (and held the scheduler pause) forever.
-    let settled = false;
-    let rafId: number | null = null;
-    const finish = (viaTimeout: boolean): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      window.clearTimeout(timerId);
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-      }
-      if (viaTimeout) {
-        recordRobustnessEvent('frameYield.timeout');
-      }
-      resolve();
-    };
-    const timerId = window.setTimeout(() => finish(true), ARTICLE_LIST_FRAME_YIELD_MAX_WAIT_MS);
-    const scheduledRafId = window.requestAnimationFrame(() => finish(false));
-    if (!settled) {
-      rafId = scheduledRafId;
-    }
+const yieldToArticleListPrefetchFrame = async (signal?: AbortSignal): Promise<void> => {
+  const canPaint = !isDocumentHidden() && typeof window.requestAnimationFrame === 'function';
+  const result = await waitForAnimationFrames({
+    timeoutMs: canPaint ? ARTICLE_LIST_FRAME_YIELD_MAX_WAIT_MS : 0,
+    signal,
   });
+  if (canPaint && result === 'timeout') recordRobustnessEvent('frameYield.timeout');
 };
 type SmartViewType = 'saved' | 'pinned' | 'unread' | 'today' | 'all' | 'read';
 
@@ -278,8 +260,8 @@ type ListSourceSwitchPayloadResolution = {
 type ListSourceSwitchSpec = {
   token: number;
   shouldReset: boolean;
+  restoredSnapshot: SourceArticleListSnapshot | null;
   sourceKey: string;
-  sourceType: SidebarSwitchSourceType;
   perfMark: string;
   query: ArticleQuery;
   deferredTaggedFeedCount: number;
@@ -444,9 +426,40 @@ const CollectionArticlesContext = createContext<CollectionArticlesState | undefi
 const CollectionLoadingContext = createContext<CollectionLoadingState | undefined>(undefined);
 const CollectionActionsContext = createContext<CollectionActions | undefined>(undefined);
 const OverlayContext = createContext<(OverlayState & OverlayActions) | undefined>(undefined);
+const OverlayActionsContext = createContext<OverlayActions | undefined>(undefined);
+const SavedListEmptyContext = createContext(false);
 const UIContext = createContext<(UIState & UIActions) | undefined>(undefined);
 const UIActionsContext = createContext<UIActions | undefined>(undefined);
 const FeedFaviconRefreshedContext = createContext<UIState['feedFaviconRefreshed'] | undefined>(undefined);
+
+/** Publish committed list membership without broadcasting the list to each consumer. */
+function createArticleLookup() {
+  let articles: Article[] = [];
+  let byHash: Map<string, Article> | undefined;
+  const listeners = new Set<() => void>();
+  return {
+    replace(next: Article[]) {
+      if (next === articles) return;
+      articles = next;
+      byHash = undefined;
+      listeners.forEach((listener) => listener());
+    },
+    find(hash: string) {
+      if (!byHash) {
+        byHash = new Map();
+        for (const article of articles) byHash.set(article.hash, article);
+      }
+      return byHash.get(hash);
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
+const ArticleLookupContext = createContext<ReturnType<typeof createArticleLookup> | undefined>(undefined);
+const skipArticleSubscription = () => () => {};
 
 // ─── Reducers ───
 
@@ -529,7 +542,7 @@ type CollectionAction =
       intentGeneration?: number;
     };
   }
-  | { type: 'APPEND_ARTICLES'; payload: { articles: Article[]; intentGeneration: number } }
+  | { type: 'APPEND_ARTICLES'; payload: { articles: Article[]; hasMore?: boolean; intentGeneration: number } }
   | { type: 'UPDATE_ARTICLE'; payload: { hash: string; updates: ArticleListUpdatePayload; removeFromUnread?: boolean; removeFromSaved?: boolean; removeFromRead?: boolean; insertOrMoveToTop?: boolean; article?: Article; intentGeneration?: number } }
   | { type: 'SET_LOADING'; payload: Partial<CollectionState> }
   | { type: 'SET_LIST_INTENT'; payload: { generation: number; searchStatus?: ArticleListSearchStatus } }
@@ -563,11 +576,13 @@ const areArticleListsEquivalent = (current: Article[], next: Article[]): boolean
       || a.saved !== b.saved
       || a.starred !== b.starred
       || (a.feedTitle ?? '') !== (b.feedTitle ?? '')
+      || a.feedEmoji !== b.feedEmoji
       || (a.feedFavicon ?? '') !== (b.feedFavicon ?? '')
       || (a.feedFaviconHasTransparency ? '1' : '0') !== (b.feedFaviconHasTransparency ? '1' : '0')
       || (a.feedFaviconBgLight ?? '') !== (b.feedFaviconBgLight ?? '')
       || (a.feedFaviconBgDark ?? '') !== (b.feedFaviconBgDark ?? '')
       || (a.publishedDate ?? '') !== (b.publishedDate ?? '')
+      || a.listSortDate !== b.listSortDate
       || (a.lastReadAt ?? '') !== (b.lastReadAt ?? '')
       || (a.previewImage ?? '') !== (b.previewImage ?? '')
     ) {
@@ -621,7 +636,7 @@ const applyArticleListMutation = (
   } else if (insertOrMoveToTop) {
     const index = nextArticles.findIndex((entry) => entry.hash === hash);
     if (index !== -1) {
-      const nextArticle = { ...nextArticles[index], ...updates };
+      const nextArticle = slimArticleForList({ ...nextArticles[index], ...updates });
       nextArticles = index === 0
         ? [nextArticle, ...nextArticles.slice(1)]
         : [
@@ -630,14 +645,14 @@ const applyArticleListMutation = (
           ...nextArticles.slice(index + 1),
         ];
     } else if (article) {
-      nextArticles = [{ ...article, ...updates }, ...nextArticles];
+      nextArticles = [slimArticleForList({ ...article, ...updates }), ...nextArticles];
       if (totalKnown) {
         nextTotal += 1;
       }
     }
   } else {
     nextArticles = nextArticles.map((entry) => (
-      entry.hash === hash ? { ...entry, ...updates } : entry
+      entry.hash === hash ? slimArticleForList({ ...entry, ...updates }) : entry
     ));
   }
 
@@ -753,7 +768,8 @@ function collectionReducer(state: CollectionState, action: CollectionAction): Co
       }
 
       const nextArticles = mergeUniqueArticlesByHash(state.articles, action.payload.articles);
-      const appendedFullPage = action.payload.articles.length >= ARTICLE_LIST_LOAD_MORE_LIMIT;
+      const appendedFullPage = action.payload.hasMore
+        ?? action.payload.articles.length >= ARTICLE_LIST_LOAD_MORE_LIMIT;
       if (state.articlesTotalKnown) {
         return {
           ...state,
@@ -1019,6 +1035,7 @@ const getRefreshSourceDescriptorFromPrevNav = (
 };
 
 export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+  const [articleLookup] = useState(createArticleLookup);
   const [navigationState, navigationDispatch] = useReducer(navigationReducer, {
     selectedFeedId: null,
     selectedFeedTitle: null,
@@ -1200,29 +1217,13 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             throw new NativeFeedRefreshFailure(feedResult.error);
           }
 
-          const inserted = nativeResult.insertedByFeedId.get(feed.id) ?? 0;
-          const updates: Partial<Feed> = {
-            lastFetched: new Date(),
-            lastFailedFetchAt: undefined,
-            consecutiveFailures: 0,
-          };
-
-          if (options?.updateCounts) {
-            const syncedCounts = await articleStore.syncFeedCountsBatch([feed.id]);
-            const counts = syncedCounts[0];
+          if (feedResult) {
+            const counts = getCommittedFeedCounts(feedResult);
             if (counts) {
-              updates.unreadCount = counts.unreadCount;
-              updates.articleCount = counts.articleCount;
-              feedLibraryMutationBus.publishFeedsCountsUpdated([{
-                feedId: feed.id,
-                unreadCount: counts.unreadCount,
-                articleCount: counts.articleCount,
-              }]);
+              feedLibraryMutationBus.publishFeedsCountsUpdated([counts]);
             }
           }
-
-          await feedsManager.updateFeed(feed.id, updates);
-          return { inserted };
+          return { inserted: nativeResult.insertedByFeedId.get(feed.id) ?? 0 };
         } catch (error) {
           settleFetch();
           throw error;
@@ -1318,12 +1319,18 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       consecutiveFailures: nextFailures,
       lastFailedFetchAt: failedAt,
     });
+    // A same-source refresh can start before the previous worker yields.
+    invalidateFeedMetadataCache();
   }, []);
   const prevNavRef = useRef<{ id: string | null, tag: string | null, smart: string | null }>({ id: null, tag: null, smart: null });
   const hasBootstrappedTotalFeedsRef = useRef(false);
   // Scroll events can fire before React publishes loading state. A ref lock
   // prevents concurrent pagination requests for the same window.
   const loadMoreInFlightRef = useRef(false);
+  const stationUiWaitRef = useRef<{
+    ready: Promise<void>;
+    finish: () => void;
+  } | null>(null);
   const refreshInFlightRef = useRef(false);
   const pendingRefreshSourceKeyRef = useRef<string | null>(null);
   const activeRefreshSourceKeyRef = useRef<string | null>(null);
@@ -1480,6 +1487,10 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return true;
     }
 
+    const nonSearchSnapshot = nonSearchSnapshotRef.current;
+    const query = options?.query !== undefined
+      ? options.query
+      : nonSearchSnapshot.sourceKey === sourceKey ? nonSearchSnapshot.query : null;
     if (isSearchActive) {
       nonSearchSnapshotRef.current = {
         sourceKey,
@@ -1487,12 +1498,11 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         total,
         totalKnown,
         pageWasFull,
-        query: options?.query ?? nonSearchSnapshotRef.current.query,
+        query,
       };
       return false;
     }
 
-    const nonSearchSnapshot = nonSearchSnapshotRef.current;
     if (
       nonSearchSnapshot.sourceKey === sourceKey
       && nonSearchSnapshot.total === total
@@ -1500,6 +1510,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       && nonSearchSnapshot.pageWasFull === pageWasFull
       && areArticleListsEquivalent(currentArticlesRef.current, list)
     ) {
+      nonSearchSnapshotRef.current = { ...nonSearchSnapshot, query };
       return false;
     }
 
@@ -1518,7 +1529,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       total,
       totalKnown,
       pageWasFull,
-      query: options?.query ?? nonSearchSnapshot.query,
+      query,
     };
     dispatchArticlesTransition(list, total, { ...options, intentGeneration });
     return true;
@@ -1598,7 +1609,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     totalKnown: boolean,
     pageWasFull: boolean,
   ) => {
-    if (list.length === 0) {
+    if (query === null || sourceKey === 'smart:saved' || list.length === 0) {
       return;
     }
 
@@ -1677,11 +1688,11 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }, []);
 
   const abortSelectionSwitchPriority = useCallback((token?: number) => {
-    feedRefreshActivity.releaseAllForegroundQueued();
-    if (selectionSchedulerPauseTokenRef.current === null) {
+    if (token !== undefined && selectionSchedulerPauseTokenRef.current !== token) {
       return;
     }
-    if (token !== undefined && selectionSchedulerPauseTokenRef.current !== token) {
+    feedRefreshActivity.releaseAllForegroundQueued();
+    if (selectionSchedulerPauseTokenRef.current === null) {
       return;
     }
     feedScheduler.releaseStationSelectionPause('selection-changed');
@@ -1814,7 +1825,6 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       ? previousSourceKey
       : null;
     clearStationUiRefreshTimer();
-    cancelSourceSelectionRefreshSchedule();
     if (previousToken > 0) {
       noteColdSwitchSkeletonCleared(previousToken, {
         articleCount: currentArticlesRef.current.length,
@@ -1835,13 +1845,20 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     switchLifecycle,
   ]);
 
+  const notifyStationRefreshUiReady = useCallback(() => {
+    if (!articleListScrollActiveRef.current && !loadMoreInFlightRef.current) {
+      stationUiWaitRef.current?.finish();
+    }
+  }, []);
+
   const clearArticleListScrollIdleState = useCallback(() => {
     if (articleListScrollIdleTimerRef.current !== null) {
       window.clearTimeout(articleListScrollIdleTimerRef.current);
       articleListScrollIdleTimerRef.current = null;
     }
     articleListScrollActiveRef.current = false;
-  }, []);
+    notifyStationRefreshUiReady();
+  }, [notifyStationRefreshUiReady]);
 
   const queueLoadMoreCommitMetric = useCallback((
     metric: LoadMoreQueryMetric,
@@ -1859,16 +1876,25 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   }, []);
 
-  const waitForStationRefreshUiBudget = useCallback(async (signal?: AbortSignal): Promise<void> => {
-    while (!signal?.aborted && (articleListScrollActiveRef.current || loadMoreInFlightRef.current)) {
-      await new Promise<void>((resolve) => {
-        window.setTimeout(resolve, STATION_REFRESH_UI_BUDGET_POLL_MS);
-      });
+  const waitForStationRefreshUiBudget = useCallback((signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted || (!articleListScrollActiveRef.current && !loadMoreInFlightRef.current)) {
+      return Promise.resolve();
     }
+    if (stationUiWaitRef.current) return stationUiWaitRef.current.ready;
 
-    if (!signal?.aborted) {
-      await yieldToArticleListPrefetchFrame();
-    }
+    let resolveReady!: () => void;
+    const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
+    const finish = () => {
+      if (stationUiWaitRef.current?.finish !== finish) return;
+      stationUiWaitRef.current = null;
+      window.clearTimeout(deadline);
+      signal?.removeEventListener('abort', finish);
+      resolveReady();
+    };
+    const deadline = window.setTimeout(finish, STATION_REFRESH_UI_DEADLINE_MS);
+    stationUiWaitRef.current = { ready, finish };
+    signal?.addEventListener('abort', finish, { once: true });
+    return ready;
   }, []);
 
   const clearError = useCallback(() => {
@@ -1991,18 +2017,13 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           cancelled: true,
         };
       }
-      // Saved search rows already carry persisted feed metadata. Avoid the
-      // normal view's per-row enrichment here: it is uncancellable and would
-      // serialize up to 100 indexed IPC reads ahead of the latest query.
-      const enriched = isSearchRequest
-        ? result.articles
-        : await savedArticlesService.enrichSavedViewArticlesMeta(result.articles);
-      const totalKnown = !isSearchRequest || enriched.length < limit;
+      const pageWasFull = result.hasMore ?? result.articles.length >= limit;
+      const totalKnown = !isSearchRequest || !pageWasFull;
       return {
-        articles: enriched,
-        total: totalKnown ? (isSearchRequest ? enriched.length : result.total) : enriched.length,
+        articles: result.articles,
+        total: isSearchRequest ? result.articles.length : result.total,
         totalKnown,
-        pageWasFull: enriched.length >= limit,
+        pageWasFull,
         query: null,
         cancelled: false,
       };
@@ -2014,12 +2035,13 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       ...(options?.searchEpoch ? { searchEpoch: options.searchEpoch } : {}),
     };
     const result = await articleStore.query(query);
-    const totalKnown = !isSearchRequest || result.articles.length < limit;
+    const pageWasFull = result.hasMore ?? result.articles.length >= limit;
+    const totalKnown = !isSearchRequest || !pageWasFull;
     return {
       articles: result.articles,
-      total: totalKnown ? (isSearchRequest ? result.articles.length : result.total) : result.articles.length,
+      total: isSearchRequest ? result.articles.length : result.total,
       totalKnown,
-      pageWasFull: result.articles.length >= limit,
+      pageWasFull,
       query,
       cancelled: result.cancelled === true,
     };
@@ -2283,8 +2305,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       try {
         ({ total: freshTotal } = await articleStore.query({
           ...tagQuery,
-          limit: 1,
-          includeTotal: true,
+          countOnly: true,
         }));
       } catch (error) {
         // Re-stash like the full path so the next idle flush retries the COUNT
@@ -2421,7 +2442,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const flushPendingSwitchVisibleReconcileIfIdle = useCallback((): void => {
     const pendingReconcile = pendingSwitchVisibleReconcileRef.current;
-    if (!pendingReconcile) {
+    if (!pendingReconcile || pendingColdSwitchSqliteTokenRef.current === pendingReconcile.token) {
       return;
     }
 
@@ -2483,54 +2504,78 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         pendingBackgroundRefreshSourceKeyRef.current = null;
 
         const intentGeneration = visibleListIntentGenerationRef.current;
-        const previousArticles = currentArticlesRef.current;
-        const previousHashes = new Set(previousArticles.map((article) => article.hash));
-        // Hidden window (kept running in the background): don't let the list
-        // grow for days; see backgroundRefreshListCap.
+        const sourceKey: string = nextSource.key;
+        const reloadEpoch = listReloadEpochRef.current;
         const capInput = {
           hidden: isDocumentHidden(),
           atTop: articleListAtTopRef.current,
-          previousLength: previousArticles.length,
+          previousLength: currentArticlesRef.current.length,
           pageSize: SMART_VIEW_ARTICLE_LIMIT,
         };
-        const query = createArticleQueryForSource(nextSource, backgroundRefreshQueryCount(capInput));
-        const { articles: freshArticles, total } = await articleStore.query(query);
-        const activeSource = activeSourceRef.current;
+        let query = createArticleQueryForSource(nextSource, backgroundRefreshQueryCount(capInput));
+        let page: ArticleQueryResult;
+        let previousHashes: Set<string>;
+        let replaceLoadedPage = false;
+        while (true) {
+          page = await articleStore.query(query);
+          if (activeSourceRef.current?.key !== sourceKey) {
+            nextSource = null;
+            break;
+          }
+          if (
+            intentGeneration !== visibleListIntentGenerationRef.current
+            || reloadEpoch !== listReloadEpochRef.current
+            || articleListSearchActiveRef.current
+            || articleListSearchQueryRef.current !== null
+            || isArticleViewTransitioning()
+            || loadMoreInFlightRef.current
+            || articleListScrollActiveRef.current
+          ) {
+            pendingBackgroundRefreshSourceKeyRef.current = sourceKey;
+            nextSource = null;
+            break;
+          }
 
-        if (!activeSource || activeSource.key !== nextSource.key) {
-          nextSource = null;
+          const loaded = currentArticlesRef.current;
+          previousHashes = new Set(loaded.map((article) => article.hash));
+          const snapshot = nonSearchSnapshotRef.current;
+          const previousTotal = snapshot.sourceKey === sourceKey && snapshot.totalKnown
+            ? snapshot.total
+            : undefined;
+          const cappedAtTop = capInput.hidden && capInput.atTop;
+          capInput.previousLength = loaded.length;
+          if (page.hasMore === false && page.total <= page.articles.length) {
+            replaceLoadedPage = true;
+            break;
+          }
+          if (replaceLoadedPage || cappedAtTop || loaded.length <= (query.limit ?? 0)
+            || canMergeBackgroundRefreshPage(page.articles, loaded, previousHashes, page.total, previousTotal)) {
+            break;
+          }
+
+          // A deleted/moved overlap row or inserts beyond the top window make
+          // the retained tail untrustworthy. Reconcile the entire loaded range.
+          const newTopRows = page.articles.filter((article) => !previousHashes.has(article.hash)).length;
+          query = createArticleQueryForSource(nextSource, fullBackgroundRefreshQueryCount(capInput)
+            + (capInput.hidden ? 0 : newTopRows));
+          replaceLoadedPage = true;
+        }
+        if (!nextSource) {
           continue;
         }
 
-        if (
-          intentGeneration !== visibleListIntentGenerationRef.current
-          || articleListSearchActiveRef.current
-          || articleListSearchQueryRef.current !== null
-          || isArticleViewTransitioning()
-          || loadMoreInFlightRef.current
-        ) {
-          pendingBackgroundRefreshSourceKeyRef.current = activeSource.key;
-          nextSource = null;
-          continue;
-        }
-
-        if (articleListScrollActiveRef.current) {
-          pendingBackgroundRefreshSourceKeyRef.current = activeSource.key;
-          nextSource = null;
-          continue;
-        }
-
+        const { articles: freshArticles, total } = page;
+        const loadedNow = currentArticlesRef.current;
         const newHashes = freshArticles
           .filter((article) => !previousHashes.has(article.hash))
           .map((article) => article.hash);
-
-        const latestActiveSource = activeSourceRef.current;
-        if (!latestActiveSource || latestActiveSource.key !== nextSource.key) {
-          nextSource = null;
-          continue;
-        }
-
-        if (newHashes.length > 0) {
+        if (newHashes.length > 0 || (replaceLoadedPage && !areArticleListsEquivalent(loadedNow, freshArticles))) {
+          const { list: publishedList } = capBackgroundRefreshList(
+            freshArticles,
+            replaceLoadedPage ? [] : loadedNow,
+            capInput,
+          );
+          const pageWasFull = publishedList.length < total;
           logListRefreshAttribution({
             sourceKey: nextSource.key,
             rowCount: freshArticles.length,
@@ -2542,19 +2587,18 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
           // Keep users anchored after passive inserts: jump to the top only
           // when they are already there, otherwise preserve a nearby row.
+          const anchorHash = articleListAnchorHashRef.current;
+          const previousAnchorIndex = anchorHash === null ? -1 : loadedNow.findIndex((row) => row.hash === anchorHash);
+          const nextAnchorIndex = anchorHash === null ? -1 : publishedList.findIndex((row) => row.hash === anchorHash);
           const scrollRequest = articleListAtTopRef.current
             ? createBackgroundScrollRequest('top')
-            : createBackgroundScrollRequest('anchor', articleListAnchorHashRef.current, {
+            : createBackgroundScrollRequest('anchor', anchorHash, {
               preserveScrollTop: articleListScrollTopRef.current,
-              prependedItemCount: newHashes.length,
+              prependedItemCount: previousAnchorIndex >= 0 && nextAnchorIndex >= 0
+                ? nextAnchorIndex - previousAnchorIndex
+                : newHashes.length,
             });
 
-          const loadedNow = currentArticlesRef.current;
-          const { list: publishedList, pageWasFull } = capBackgroundRefreshList(
-            freshArticles,
-            loadedNow,
-            capInput,
-          );
           currentArticlesRef.current = publishedList;
           loadMorePagingSnapshotRef.current = {
             length: publishedList.length,
@@ -2623,7 +2667,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           });
         }
 
-        const pendingSourceKey = pendingBackgroundRefreshSourceKeyRef.current;
+        const pendingSourceKey: string | null = pendingBackgroundRefreshSourceKeyRef.current;
         const latestSource: RefreshSourceDescriptor | null = activeSourceRef.current;
         nextSource = pendingSourceKey !== null && latestSource?.key === pendingSourceKey
           ? latestSource
@@ -2754,9 +2798,10 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const runNativeSwitchStationRefresh = useCallback((feedIds: string[], token: number, tagName: string): {
     inserted: number;
     scopeGeneration: number;
+    ranForegroundBatch: boolean;
   } => {
     if (!isSelectionActive(token)) {
-      return { inserted: 0, scopeGeneration: 0 };
+      return { inserted: 0, scopeGeneration: 0, ranForegroundBatch: false };
     }
 
     sidebarSwitchTrace.mark(token, 'station-network-refresh-started', {
@@ -2781,7 +2826,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       0,
       { insertedTotal: 0, deferredFeedCount: feedIds.length, scheduledBackground: true },
     );
-    return { inserted: 0, scopeGeneration };
+    return { inserted: 0, scopeGeneration, ranForegroundBatch: false };
   }, [isSelectionActive]);
 
   /**
@@ -2796,9 +2841,9 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     sourceKey: string,
     intent: SourceRefreshIntent = 'manual',
     tagName: string,
-  ): Promise<{ inserted: number; scopeGeneration: number }> => {
+  ): Promise<{ inserted: number; scopeGeneration: number; ranForegroundBatch: boolean }> => {
     if (feedIds.length === 0) {
-      return { inserted: 0, scopeGeneration: 0 };
+      return { inserted: 0, scopeGeneration: 0, ranForegroundBatch: false };
     }
 
     // Switches into stations whose feeds have never been fetched (or explicit
@@ -2815,7 +2860,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     ) {
       const feedById = await getFeedMetadataMapCached();
       if (!isSelectionActive(token)) {
-        return { inserted: 0, scopeGeneration: 0 };
+        return { inserted: 0, scopeGeneration: 0, ranForegroundBatch: false };
       }
       needsInitialFetch = hasNeverFetchedFeedsInCatalog(feedIds, feedById);
     }
@@ -2859,13 +2904,13 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         sidebarSwitchTrace.mark(token, 'station-refresh-deferred', {
           deferredFeedCount: deferredFeedIds.length,
         });
-        return { inserted: 0, scopeGeneration };
+        return { inserted: 0, scopeGeneration, ranForegroundBatch: false };
       }
-      return { inserted: 0, scopeGeneration: 0 };
+      return { inserted: 0, scopeGeneration: 0, ranForegroundBatch: false };
     }
 
     if (!isSelectionActive(token)) {
-      return { inserted: 0, scopeGeneration: 0 };
+      return { inserted: 0, scopeGeneration: 0, ranForegroundBatch: false };
     }
 
     // Atomic: record the true switch scope (station feed count, NOT the
@@ -2943,7 +2988,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           releaseQueuedStationFeed();
         }
       } finally {
-        await yieldToArticleListPrefetchFrame();
+        await yieldToArticleListPrefetchFrame(activeSignal);
       }
     };
 
@@ -2960,6 +3005,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
         try {
           await waitForStationRefreshUiBudget(activeSignal);
+          if (activeSignal?.aborted) return { inserted: 0, scopeGeneration: interactiveRefreshScopeToken, ranForegroundBatch: false };
           const nativeResult = await runNativeFeedRefresh({
             feedIds: foregroundFeedIds,
             forceRefreshFeedIds: (options.forceNetwork || options.bypassBackoff)
@@ -2971,7 +3017,6 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             onFeedSettled: settleFeed,
             onFeedComplete: (payload) => {
               if (!payload.error && (payload.insertedCount ?? 0) > 0) {
-                feedsNeedingCountSync.add(payload.feedId);
                 if (isSelectionActive(token)) {
                   scheduleStationUiRefresh(sourceKey);
                 }
@@ -2983,6 +3028,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             settleFeed(id);
           }
 
+          const committedCounts = [];
           for (const feedResult of nativeResult.feedResults) {
             if (feedResult.error) {
               // Rust already persisted the failure; re-recording here read the
@@ -2991,12 +3037,21 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               continue;
             }
 
+            const counts = getCommittedFeedCounts(feedResult);
+            if (counts) {
+              committedCounts.push(counts);
+            }
             if ((feedResult.insertedCount ?? 0) > 0) {
-              feedsNeedingCountSync.add(feedResult.feedId);
+              if (!counts) {
+                feedsNeedingCountSync.add(feedResult.feedId);
+              }
               if (isSelectionActive(token)) {
                 scheduleStationUiRefresh(sourceKey);
               }
             }
+          }
+          if (committedCounts.length > 0) {
+            feedLibraryMutationBus.publishFeedsCountsUpdated(committedCounts);
           }
 
           insertedTotal = nativeResult.insertedArticles;
@@ -3049,7 +3104,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         feedScheduler.suppressFeedsForNextCycle(foregroundFeedIds);
       }
 
-      return { inserted: insertedTotal, scopeGeneration: interactiveRefreshScopeToken };
+      return { inserted: insertedTotal, scopeGeneration: interactiveRefreshScopeToken, ranForegroundBatch: true };
     } finally {
       releaseQueuedFeed();
       invalidateFeedMetadataCache();
@@ -3113,7 +3168,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     sourceKey: string,
     token?: number,
     sourceType?: SidebarSwitchSourceType,
-  ) => {
+  ): SourceArticleListSnapshot | null => {
     if (articleListSearchQueryRef.current !== null) {
       currentArticlesRef.current = [];
       loadMorePagingSnapshotRef.current = {
@@ -3128,7 +3183,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (token !== undefined && sourceType !== undefined) {
         noteColdSwitchSkeletonStarted(token, sourceKey, sourceType);
       }
-      return;
+      return null;
     }
     const restored = restoreSourceArticleSnapshot(sourceKey);
     if (!restored) {
@@ -3145,16 +3200,9 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (token !== undefined && sourceType !== undefined) {
         noteColdSwitchSkeletonStarted(token, sourceKey, sourceType);
       }
-    } else {
-      dispatchArticlesTransitionIfChanged(restored.list, restored.total, {
-        totalKnown: restored.totalKnown,
-        pageWasFull: restored.pageWasFull,
-        sourceKey,
-        query: restored.query,
-      });
-      collectionDispatch({ type: 'SET_LOADING', payload: { isLoadingArticles: false } });
     }
-  }, [dispatchArticlesTransitionIfChanged, noteColdSwitchSkeletonStarted, restoreSourceArticleSnapshot]);
+    return restored;
+  }, [noteColdSwitchSkeletonStarted, restoreSourceArticleSnapshot]);
 
   const hasNeverFetchedFeedsForSource = useCallback(async (
     sourceKey: string,
@@ -3218,7 +3266,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           STATION_SWITCH_SQLITE_RECONCILE_LIMIT,
         );
         const queryStartedAt = getPerformanceTimeMs();
-        const { articles: stored } = await articleStore.query({
+        const { articles: stored, hasMore } = await articleStore.query({
           ...query,
           limit: queryLimit,
           // H12: includeTotal: true runs COUNT(DISTINCT) on large stations and
@@ -3231,7 +3279,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           return false;
         }
 
-        const resolvedPage = resolveDeferredPageTotal(stored.length, queryLimit);
+        const resolvedPage = resolveDeferredPageTotal(stored.length, queryLimit, hasMore);
         const resolvedTotal = resolvedPage.total;
 
         const dispatchStartedAt = performance.now();
@@ -3274,7 +3322,8 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           sourceKey,
           query,
         });
-        if (!resolvedPage.totalKnown && resolvedPage.pageWasFull) {
+        if (!resolvedPage.totalKnown && resolvedPage.pageWasFull
+          && pendingSwitchVisibleReconcileRef.current?.mode !== 'full') {
           pendingSwitchVisibleReconcileRef.current = {
             token,
             sourceKey,
@@ -3383,20 +3432,16 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     awaitInitialFetch?: boolean;
   }) => {
     const { token, sourceKey } = args;
+    const signal = switchLifecycle.currentSignal;
+    if (!signal || !isSelectionActive(token)) return;
     pendingColdSwitchSqliteTokenRef.current = token;
-    let paintGateCancelled = false;
-    const unregisterPaintGateCancel = switchLifecycle.onSupersede(() => {
-      paintGateCancelled = true;
-    });
 
     void (async () => {
       let dispatched = false;
       let painted = false;
 
       try {
-        painted = await waitForArticleListPaintGate(isSelectionActive, token, {
-          isCancelled: () => paintGateCancelled,
-        });
+        painted = await waitForArticleListPaintGate(token, signal);
         if (!painted || !isSelectionActive(token)) {
           return;
         }
@@ -3405,8 +3450,6 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } catch (error) {
         logger.warn('FeedContext', 'Deferred switch SQLite page failed', { error, sourceKey, token });
       } finally {
-        unregisterPaintGateCancel();
-
         if (!isSelectionActive(token)) {
           clearPendingColdSwitchSqlite(token);
           return;
@@ -3463,16 +3506,14 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         articleListScrollIdleTimerRef.current = null;
         articleListScrollActiveRef.current = false;
         feedScheduler.setRuntimeUiState({ scrollActive: false });
+        notifyStationRefreshUiReady();
 
         const activeSource = activeSourceRef.current;
         if (!activeSource || articleListSearchActiveRef.current) {
           return;
         }
 
-        const pendingReconcile = pendingSwitchVisibleReconcileRef.current;
-        if (pendingReconcile && pendingReconcile.sourceKey === activeSource.key) {
-          void reconcileSwitchVisiblePage(pendingReconcile);
-        }
+        flushPendingSwitchVisibleReconcileIfIdle();
 
         if (pendingBackgroundRefreshSourceKeyRef.current === activeSource.key) {
           void applyBackgroundRefreshForSource(activeSource);
@@ -3498,7 +3539,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     if (pendingBackgroundRefreshSourceKeyRef.current === activeSource.key) {
       void applyBackgroundRefreshForSource(activeSource);
     }
-  }, [applyBackgroundRefreshForSource, flushPendingSwitchVisibleReconcileIfIdle, reconcileSwitchVisiblePage]);
+  }, [applyBackgroundRefreshForSource, flushPendingSwitchVisibleReconcileIfIdle, notifyStationRefreshUiReady]);
 
   useDependencyEffect(() => {
     const pending = pendingLoadMoreCommitMetricRef.current;
@@ -3740,6 +3781,12 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       let freshArticleCount = currentArticlesRef.current.length;
       let freshArticleTotal = nonSearchSnapshotRef.current.total;
+      // A foreground batch can insert nothing even though another writer
+      // committed rows after the local page was read. A COUNT can't surface them.
+      const reconcileForegroundPage = stationRefresh.ranForegroundBatch && insertedCount === 0;
+      const reconcileMode = reconcileForegroundPage || warmSnapshotReconcileTokenRef.current === token
+        ? 'full'
+        : 'total-only';
       // Cold Phase A owns the first DB page. A concurrent reconcile here used
       // includeTotal:true (COUNT DISTINCT) and raced the deferred page query —
       // 2026-07-14 Tech switch: sqlite-query-deferred 6071ms while Phase B
@@ -3773,24 +3820,24 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           token,
           sourceKey,
           tagQuery,
-          mode: 'total-only',
+          mode: reconcileMode,
         };
       } else if (isArticleViewTransitioning()) {
-        pendingBackgroundRefreshSourceKeyRef.current = sourceKey;
+        if (!reconcileForegroundPage) {
+          pendingBackgroundRefreshSourceKeyRef.current = sourceKey;
+        }
         pendingSwitchVisibleReconcileRef.current = {
           token,
           sourceKey,
           tagQuery,
-          mode: warmSnapshotReconcileTokenRef.current === token ? 'full' : 'total-only',
+          mode: reconcileMode,
         };
       } else {
         await reconcileSwitchVisiblePage({
           token,
           sourceKey,
           tagQuery,
-          mode: warmSnapshotReconcileTokenRef.current === token
-            ? 'full'
-            : (currentArticlesRef.current.length > 0 ? 'total-only' : 'full'),
+          mode: currentArticlesRef.current.length > 0 ? reconcileMode : 'full',
         });
         freshArticleCount = currentArticlesRef.current.length;
         freshArticleTotal = nonSearchSnapshotRef.current.total;
@@ -3835,7 +3882,6 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   }, [
     completeNetworkPhaseSwitchLoading,
-    dispatchArticlesTransitionIfChanged,
     isArticleViewTransitioning,
     isSelectionActive,
     requeueActiveSearchForSource,
@@ -3844,65 +3890,41 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   ]);
 
   const requestSwitchNetworkRefresh = useCallback((payload: FeedSourceRefreshPayload | TagSourceRefreshPayload) => {
-    scheduleSourceRefreshAfterPaint(payload, {
-      isSelectionActive,
-      onRefreshRequested: (readyPayload) => {
-        if (readyPayload.kind === 'feed') {
-          void runFeedNetworkRefreshPhase(readyPayload);
-          return;
-        }
-
-        void runTagNetworkRefreshPhase(readyPayload);
-      },
+    const signal = switchLifecycle.currentSignal;
+    if (!signal || !isSelectionActive(payload.token)) return;
+    void scheduleSourceRefreshAfterPaint(payload, signal, (readyPayload) => {
+      if (readyPayload.kind === 'feed') {
+        void runFeedNetworkRefreshPhase(readyPayload);
+        return;
+      }
+      void runTagNetworkRefreshPhase(readyPayload);
     });
-  }, [isSelectionActive, runFeedNetworkRefreshPhase, runTagNetworkRefreshPhase]);
+  }, [isSelectionActive, runFeedNetworkRefreshPhase, runTagNetworkRefreshPhase, switchLifecycle]);
 
   /**
    * Unified Phase A pipeline for feed and station (tag) switches:
-   * immediate-paint bookkeeping, snapshot restore, coalesce yield, deferred
+   * immediate-paint bookkeeping, deferred
    * cold SQLite page, then Phase B scheduling through the paint gate. Source
    * differences (query shape, feed-id resolution, article close semantics)
    * come in through the spec.
    */
   const runListSourceSwitch = useCallback(async (spec: ListSourceSwitchSpec) => {
-    const { token, shouldReset, sourceKey, perfMark, query } = spec;
-    let restoredSnapshot: SourceArticleListSnapshot | null = null;
+    const { token, shouldReset, sourceKey, perfMark, query, restoredSnapshot } = spec;
 
     if (HAS_PERFORMANCE_API) {
       performance.mark(`${perfMark}:start`);
     }
 
     if (shouldReset) {
-      const immediatePaintApplied = switchLifecycle.isImmediatePaintApplied(token);
-      restoredSnapshot = articleListSearchQueryRef.current === null
-        ? restoreSourceArticleSnapshot(sourceKey)
-        : null;
       if (restoredSnapshot) {
         warmSnapshotReconcileTokenRef.current = token;
         sidebarSwitchTrace.mark(token, 'snapshot-restored', {
           cachedArticleCount: restoredSnapshot.list.length,
           cachedArticleTotal: restoredSnapshot.total,
         });
-      } else if (!immediatePaintApplied) {
-        collectionDispatch({ type: 'RESET_FOR_SOURCE_SWITCH' });
-        noteColdSwitchSkeletonStarted(token, sourceKey, spec.sourceType);
       }
       spec.closeArticleForSwitch();
       sidebarSwitchTrace.mark(token, spec.closeTraceMark);
-
-      if (!immediatePaintApplied) {
-        // Yield one macrotask so a burst of sidebar clicks can supersede this
-        // attempt before it queues IPC + article mapping work.
-        const stillActive = await traceSidebarSwitchAsync(token, 'coalesce-yield', async () => {
-          await new Promise<void>((resolve) => {
-            window.setTimeout(resolve, 0);
-          });
-          return isSelectionActive(token);
-        });
-        if (!stillActive) {
-          return;
-        }
-      }
     }
 
     try {
@@ -4028,13 +4050,10 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     flushPendingSwitchVisibleReconcileIfIdle,
     isSelectionActive,
     noteColdSwitchSkeletonCleared,
-    noteColdSwitchSkeletonStarted,
     requestSwitchNetworkRefresh,
-    restoreSourceArticleSnapshot,
     runFeedNetworkRefreshPhase,
     runTagNetworkRefreshPhase,
     scheduleDeferredSwitchSqlitePage,
-    switchLifecycle,
   ]);
 
   const handleFeedSelection = useCallback(async (
@@ -4042,6 +4061,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     shouldReset: boolean,
     token: number,
     options: RefreshTriggerOptions = {},
+    restoredSnapshot: SourceArticleListSnapshot | null = null,
   ) => {
     const sourceKey = `feed:${feedId}`;
     const perfMark = `select-feed:${feedId}:${token}`;
@@ -4050,8 +4070,8 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     await runListSourceSwitch({
       token,
       shouldReset,
+      restoredSnapshot,
       sourceKey,
-      sourceType: 'feed',
       perfMark,
       query: feedQuery,
       deferredTaggedFeedCount: 1,
@@ -4080,6 +4100,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     shouldReset: boolean,
     token: number,
     options: RefreshTriggerOptions = {},
+    restoredSnapshot: SourceArticleListSnapshot | null = null,
   ) => {
     const sourceKey = `tag:${tagName}`;
     const perfMark = `select-tag:${tagName}:${token}`;
@@ -4088,8 +4109,8 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     await runListSourceSwitch({
       token,
       shouldReset,
+      restoredSnapshot,
       sourceKey,
-      sourceType: 'tag',
       perfMark,
       query: tagQuery,
       deferredTaggedFeedCount: 0,
@@ -4188,7 +4209,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       try {
         const queryStartedAt = getPerformanceTimeMs();
-        const { articles: saved, total } = await savedArticlesService.querySavedViewArticles(SMART_VIEW_ARTICLE_LIMIT);
+        const { articles: saved, total, hasMore } = await savedArticlesService.querySavedViewArticles(SMART_VIEW_ARTICLE_LIMIT);
         recordRobustnessDuration('sidebarSwitch.sqlitePageMs', getPerformanceTimeMs() - queryStartedAt);
         if (!isSelectionActive(token)) return;
 
@@ -4196,24 +4217,12 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           clearSavedLoading: true,
           sourceKey,
           query: null,
+          pageWasFull: hasMore ?? saved.length >= SMART_VIEW_ARTICLE_LIMIT,
         });
         interactionPerformance.markTimedInteractionStage('sidebar-switch', sourceKey, 'cachedReady', {
           cachedArticleCount: saved.length,
           cachedArticleTotal: total,
         });
-
-        const enriched = await savedArticlesService.enrichSavedViewArticlesMeta(saved);
-        if (isSelectionActive(token)) {
-          dispatchArticlesTransitionIfChanged(enriched, total, {
-            clearSavedLoading: true,
-            sourceKey,
-            query: null,
-          });
-          interactionPerformance.markTimedInteractionStage('sidebar-switch', sourceKey, 'enrichedReady', {
-            enrichedArticleCount: enriched.length,
-            enrichedArticleTotal: total,
-          });
-        }
       } catch (error) {
         recordRobustnessEvent('feedContext.asyncPhaseFailed');
         logger.warn('FeedContext', 'Smart view query failed', { viewType: type, token, error });
@@ -4326,17 +4335,14 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const token = beginSelectionRequest({
       acknowledge: options.acknowledgeSidebar !== false && !options.restore,
     });
-    if (!isSameFeed) {
-      applyImmediateSelectionSwitchPaint(`feed:${feedId}`, token, 'feed');
-      switchLifecycle.markImmediatePaintApplied(token);
-    }
+    const restoredSnapshot = isSameFeed ? null : applyImmediateSelectionSwitchPaint(`feed:${feedId}`, token, 'feed');
     sidebarSwitchTrace.begin(token, `feed:${feedId}`, 'feed', {
       sourceId: feedId,
       sourceLabel: title,
       isSameSource: isSameFeed,
     });
-    void handleFeedSelection(feedId, !isSameFeed, token, options);
-  }, [advanceVisibleListIntent, applyImmediateSelectionSwitchPaint, beginSelectionRequest, cancelActiveSearch, clearArticleListScrollIdleState, handleFeedSelection, settlePendingSearchRequest, switchLifecycle]);
+    void handleFeedSelection(feedId, !isSameFeed, token, options, restoredSnapshot);
+  }, [advanceVisibleListIntent, applyImmediateSelectionSwitchPaint, beginSelectionRequest, cancelActiveSearch, clearArticleListScrollIdleState, handleFeedSelection, settlePendingSearchRequest]);
 
   const selectTag = useCallback(async (
     tagName: string,
@@ -4373,17 +4379,14 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const token = beginSelectionRequest({
       acknowledge: options.acknowledgeSidebar !== false && !options.restore,
     });
-    if (!isSameTag) {
-      applyImmediateSelectionSwitchPaint(`tag:${tagName}`, token, 'tag');
-      switchLifecycle.markImmediatePaintApplied(token);
-    }
+    const restoredSnapshot = isSameTag ? null : applyImmediateSelectionSwitchPaint(`tag:${tagName}`, token, 'tag');
     sidebarSwitchTrace.begin(token, `tag:${tagName}`, 'tag', {
       sourceId: tagName,
       sourceLabel: tagName,
       isSameSource: isSameTag,
     });
-    void handleTagSelection(tagName, !isSameTag, token, options);
-  }, [advanceVisibleListIntent, applyImmediateSelectionSwitchPaint, beginSelectionRequest, cancelActiveSearch, clearArticleListScrollIdleState, handleTagSelection, settlePendingSearchRequest, switchLifecycle]);
+    void handleTagSelection(tagName, !isSameTag, token, options, restoredSnapshot);
+  }, [advanceVisibleListIntent, applyImmediateSelectionSwitchPaint, beginSelectionRequest, cancelActiveSearch, clearArticleListScrollIdleState, handleTagSelection, settlePendingSearchRequest]);
 
   const selectSmartView = useCallback(async (
     viewType: SmartViewType,
@@ -4905,9 +4908,11 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     });
     try {
       if (!isUrgentLoadMore && !showLoadingIndicator) {
-        await yieldToArticleListPrefetchFrame();
+        const signal = switchLifecycle.currentSignal;
+        await yieldToArticleListPrefetchFrame(signal);
         if (
-          token !== switchLifecycle.currentToken
+          signal?.aborted
+          || token !== switchLifecycle.currentToken
           || activeSearchText !== articleListSearchQueryRef.current
           || searchRevision !== articleListSearchRevisionRef.current
           || intentGeneration !== visibleListIntentGenerationRef.current
@@ -4917,11 +4922,14 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         }
       }
 
-      let more: { articles: Article[]; cancelled?: boolean };
+      let more: { articles: Article[]; cancelled?: boolean; hasMore?: boolean };
       const sortForCursor = activeSearchText && source
         ? createArticleQueryForSource(source, SMART_VIEW_ARTICLE_LIMIT, activeSearchText).sort
         : lastQueryRef.current?.sort;
       const cursor = getArticlePaginationCursor(paging.lastArticle, sortForCursor);
+      const savedCursor = paging.lastArticle?.savedArticleId
+        ? { date: paging.lastArticle.fetchedDate, id: paging.lastArticle.savedArticleId }
+        : undefined;
       const queryStartedAtMs = getPerformanceTimeMs();
       if (activeSearchText) {
         if (!source) {
@@ -4946,10 +4954,11 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         if (source.type === 'smart' && source.viewType === 'saved') {
           more = await savedArticlesService.querySavedViewArticles(
             requestedLimit,
-            offset,
+            savedCursor ? undefined : offset,
             activeSearchText,
             false,
             loadMoreSearchEpoch,
+            savedCursor,
           );
         } else {
           const searchQuery = createArticleQueryForSource(source, SMART_VIEW_ARTICLE_LIMIT, activeSearchText);
@@ -4962,8 +4971,10 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           });
         }
       } else if (source?.type === 'smart' && source.viewType === 'saved') {
-        more = await savedArticlesService.querySavedViewArticles(requestedLimit, offset);
-      } else if (lastQueryRef.current) {
+        more = await savedArticlesService.querySavedViewArticles(
+          requestedLimit, savedCursor ? undefined : offset, undefined, false, undefined, savedCursor,
+        );
+      } else if (lastQueryRef.current && lastQuerySourceKeyRef.current === sourceKey) {
         more = await articleStore.query({ ...lastQueryRef.current, limit: requestedLimit, cursor, includeTotal: false });
       } else {
         return;
@@ -4995,7 +5006,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         buffered: false,
       };
       const nextList = mergeUniqueArticlesByHash(currentArticlesRef.current, more.articles);
-      const appendedFullPage = more.articles.length >= requestedLimit;
+      const appendedFullPage = more.hasMore ?? more.articles.length >= requestedLimit;
       const nextTotalKnown = paging.articlesTotalKnown || !appendedFullPage;
       const nextTotal = nextTotalKnown && !paging.articlesTotalKnown
         ? nextList.length
@@ -5014,21 +5025,23 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           ...nonSearchSnapshotRef.current,
           sourceKey,
           list: nextList,
-          pageWasFull: more.articles.length >= requestedLimit,
+          total: nextTotal,
+          totalKnown: nextTotalKnown,
+          pageWasFull: appendedFullPage,
         };
       }
       if (isUrgentLoadMore || showLoadingIndicator) {
         queueLoadMoreCommitMetric(metric, 'urgent');
         collectionDispatch({
           type: 'APPEND_ARTICLES',
-          payload: { articles: more.articles, intentGeneration },
+          payload: { articles: more.articles, hasMore: more.hasMore, intentGeneration },
         });
       } else {
         queueLoadMoreCommitMetric(metric, 'transition');
         startTransition(() => {
           collectionDispatch({
             type: 'APPEND_ARTICLES',
-            payload: { articles: more.articles, intentGeneration },
+            payload: { articles: more.articles, hasMore: more.hasMore, intentGeneration },
           });
         });
       }
@@ -5036,6 +5049,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       // Always release the lock. Only mutate visible loading flags if this
       // request still belongs to the active navigation token.
       loadMoreInFlightRef.current = false;
+      notifyStationRefreshUiReady();
       if (
         loadMoreSearchEpoch !== null
         && activeSearchEpochRef.current === loadMoreSearchEpoch
@@ -5066,6 +5080,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     applyBackgroundRefreshForSource,
     createArticleQueryForSource,
     flushPendingSwitchVisibleReconcileIfIdle,
+    notifyStationRefreshUiReady,
     queueLoadMoreCommitMetric,
   ]);
 
@@ -5100,6 +5115,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     const intentGeneration = visibleListIntentGenerationRef.current;
+    const listArticle = article ? slimArticleForList(article) : undefined;
     const currentContainsArticle = currentArticlesRef.current.some((entry) => entry.hash === hash);
     const visiblePayload: ArticleListMutationPayload = {
       hash,
@@ -5108,7 +5124,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       removeFromSaved,
       removeFromRead,
       insertOrMoveToTop: searchText ? insertOrMoveToTop && currentContainsArticle : insertOrMoveToTop,
-      article: searchText && !currentContainsArticle ? undefined : article ?? undefined,
+      article: searchText && !currentContainsArticle ? undefined : listArticle,
       intentGeneration,
     };
     const nextVisible = applyArticleListMutation(
@@ -5137,7 +5153,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           removeFromSaved,
           removeFromRead,
           insertOrMoveToTop,
-          article: article ?? undefined,
+          article: listArticle,
         },
       );
       nonSearchSnapshotRef.current = {
@@ -5315,10 +5331,8 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   useMountEffect(() => {
     isFeedProviderMountedRef.current = true;
     const stopMemoryDiagnostics = startRendererSessionMemoryDiagnostics(() => ({
-      loadedArticleCount: currentArticlesRef.current.length,
+      articles: currentArticlesRef.current,
       articlesTotalCount: nonSearchSnapshotRef.current.total,
-      estimatedSerializedListKb: estimateSerializedArticleListKb(currentArticlesRef.current),
-      internFeedCount: getInternedFeedMetadataCount(),
       articleViewOpen: articleViewOverlayPhaseRef.current !== 'closed',
       articleListScrollActive: articleListScrollActiveRef.current,
       searchActive: articleListSearchActiveRef.current,
@@ -5397,6 +5411,7 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         stationUiBatchTimerRef.current = null;
       }
       switchLifecycle.dispose();
+      stationUiWaitRef.current?.finish();
       if (selectionSchedulerPauseTokenRef.current !== null) {
         abortSelectionSwitchPriority(selectionSchedulerPauseTokenRef.current);
       }
@@ -5467,14 +5482,21 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     clearArticleListSearch,
   ]);
 
-  const overlayValue = useMemo(() => ({
-    ...overlayState,
+  const overlayActionsValue = useMemo((): OverlayActions => ({
     selectArticle,
     setActiveArticle,
     requestCloseArticle,
     completeArticleClose,
     setArticleViewOverlayPhase,
-  }), [overlayState, selectArticle, setActiveArticle, requestCloseArticle, completeArticleClose, setArticleViewOverlayPhase]);
+  }), [selectArticle, setActiveArticle, requestCloseArticle, completeArticleClose, setArticleViewOverlayPhase]);
+  const overlayValue = useMemo(() => ({
+    ...overlayState,
+    ...overlayActionsValue,
+  }), [overlayState, overlayActionsValue]);
+
+  useLayoutDependencyEffect(() => {
+    articleLookup.replace(collectionState.articles);
+  }, [articleLookup, collectionState.articles]);
 
   const uiValue = useMemo(() => ({
     ...uiState,
@@ -5498,7 +5520,13 @@ export const FeedProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               <CollectionActionsContext.Provider value={collectionActionsValue}>
                 <CollectionArticlesContext.Provider value={collectionArticlesValue}>
                   <CollectionLoadingContext.Provider value={collectionLoadingValue}>
-                    {children}
+                    <OverlayActionsContext.Provider value={overlayActionsValue}>
+                      <ArticleLookupContext.Provider value={articleLookup}>
+                        <SavedListEmptyContext.Provider value={navigationState.selectedSmartView === 'saved' && collectionState.articles.length === 0}>
+                          {children}
+                        </SavedListEmptyContext.Provider>
+                      </ArticleLookupContext.Provider>
+                    </OverlayActionsContext.Provider>
                   </CollectionLoadingContext.Provider>
                 </CollectionArticlesContext.Provider>
               </CollectionActionsContext.Provider>
@@ -5574,6 +5602,31 @@ export const useFeedOverlay = () => {
   if (!context) throw new Error('useFeedOverlay must be used within OverlayProvider');
   return context;
 };
+
+export const useFeedOverlayActions = (): OverlayActions => {
+  const context = useContext(OverlayActionsContext);
+  if (!context) throw new Error('useFeedOverlayActions must be used within OverlayActionsProvider');
+  return context;
+};
+
+export function useFeedArticleInList(hash: string | null): Article | undefined {
+  const lookup = useContext(ArticleLookupContext);
+  return useSyncExternalStore(
+    (hash && lookup?.subscribe) || skipArticleSubscription,
+    () => hash ? lookup?.find(hash) : undefined,
+  );
+}
+
+/** Undefined outside the main-window provider, where the caller owns navigation. */
+export function useFeedArticleAvailable(hash?: string): boolean | undefined {
+  const lookup = useContext(ArticleLookupContext);
+  return useSyncExternalStore(
+    (hash && lookup?.subscribe) || skipArticleSubscription,
+    () => hash && lookup ? lookup.find(hash) !== undefined : undefined,
+  );
+}
+
+export const useFeedSavedListEmpty = () => useContext(SavedListEmptyContext);
 
 export const useFeedUI = () => {
   const context = useContext(UIContext);

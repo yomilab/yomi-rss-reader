@@ -1,0 +1,523 @@
+/* Shared window surfaces and controls for Settings and Manage Feeds. */
+.settings-window {
+  --settings-accent: var(--system-accent-color, #007aff);
+  --settings-nav-glyph: color-mix(in srgb, var(--settings-accent) 78%, #1f1f21);
+  --settings-main-bg: #faf9f7;
+  --settings-card-bg: #ffffff;
+  --settings-control-bg: #f1f0ee;
+  --settings-control-bg-hover: #e8e7e5;
+  --settings-card-border: rgba(0, 0, 0, 0.07);
+  --settings-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --settings-row-border: rgba(0, 0, 0, 0.07);
+  --settings-control-border: rgba(0, 0, 0, 0.1);
+  --settings-control-border-hover: rgba(0, 0, 0, 0.16);
+  --settings-control-border-focus: color-mix(in srgb, var(--settings-accent) 60%, transparent);
+  --settings-control-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+  --settings-focus-ring: 0 0 0 3px color-mix(in srgb, var(--settings-accent) 28%, transparent);
+  --settings-text-primary: #1f1f21;
+  --settings-text-secondary: #6e6e76;
+  --settings-text-tertiary: #9a9aa1;
+  --settings-key-text: #3a3a3d;
+  --settings-kbd-bg: #ffffff;
+  --settings-kbd-border: rgba(0, 0, 0, 0.12);
+  --settings-switch-off: rgba(0, 0, 0, 0.12);
+  --settings-switch-on: var(--settings-accent);
+  --settings-range-track: rgba(0, 0, 0, 0.1);
+  --settings-icon-hover-bg: rgba(0, 0, 0, 0.05);
+  --settings-primary-bg: color-mix(in srgb, var(--settings-accent) 14%, var(--settings-control-bg));
+  --settings-primary-bg-hover: color-mix(in srgb, var(--settings-accent) 22%, var(--settings-control-bg));
+  --settings-primary-border: color-mix(in srgb, var(--settings-accent) 32%, var(--settings-control-border));
+  --settings-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='14' viewBox='0 0 10 14' fill='none'%3E%3Cpath d='M2 5L5 2L8 5M2 9L5 12L8 9' stroke='%236E6E76' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background-color: transparent;
+  overflow: hidden;
+  z-index: 1;
+  position: relative;
+  font-family: var(--font-family-ui);
+  border-radius: var(--app-window-radius);
+  color: var(--settings-text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+[data-theme="dark"] .settings-window {
+  --settings-nav-glyph: var(--settings-accent);
+  --settings-main-bg: #1b1b1d;
+  --settings-card-bg: #262628;
+  --settings-control-bg: #333336;
+  --settings-control-bg-hover: #3b3b3e;
+  --settings-card-border: rgba(255, 255, 255, 0.07);
+  --settings-card-shadow: none;
+  --settings-row-border: rgba(255, 255, 255, 0.07);
+  --settings-control-border: rgba(255, 255, 255, 0.08);
+  --settings-control-border-hover: rgba(255, 255, 255, 0.16);
+  --settings-control-shadow: none;
+  --settings-text-primary: #f2f2f4;
+  --settings-text-secondary: #a1a1a9;
+  --settings-text-tertiary: #77777e;
+  --settings-key-text: rgba(255, 255, 255, 0.9);
+  --settings-kbd-bg: #3a3a3d;
+  --settings-kbd-border: rgba(255, 255, 255, 0.1);
+  --settings-switch-off: rgba(255, 255, 255, 0.16);
+  --settings-range-track: rgba(255, 255, 255, 0.14);
+  --settings-icon-hover-bg: rgba(255, 255, 255, 0.06);
+  --settings-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='14' viewBox='0 0 10 14' fill='none'%3E%3Cpath d='M2 5L5 2L8 5M2 9L5 12L8 9' stroke='%23A1A1A9' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+/* Ensure full coverage */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+}
+
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+.settings-main-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 18px 24px 28px;
+}
+
+/* Match visible settings scrollbars to the article-list scrollbar treatment. */
+.settings-main-scroll,
+.settings-textarea {
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb-color) var(--scrollbar-track-color);
+  -ms-overflow-style: scrollbar;
+}
+
+.settings-main-scroll::-webkit-scrollbar,
+.settings-textarea::-webkit-scrollbar {
+  display: block;
+  width: var(--scrollbar-width);
+  background-color: var(--scrollbar-track-color);
+}
+
+.settings-main-scroll::-webkit-scrollbar-track,
+.settings-textarea::-webkit-scrollbar-track {
+  background-color: var(--scrollbar-track-color);
+}
+
+.settings-main-scroll::-webkit-scrollbar-thumb,
+.settings-textarea::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb-color);
+  border-radius: var(--scrollbar-radius);
+}
+
+.settings-main-scroll::-webkit-scrollbar-thumb:hover,
+.settings-textarea::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover-color);
+}
+
+.settings-content {
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+}
+
+/* ── Groups (cards) and rows ─────────────────────────────────────────────── */
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.settings-group-title {
+  margin: 0 0 0 4px;
+  color: var(--settings-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+}
+
+.settings-group-footer {
+  margin: 0 4px;
+  color: var(--settings-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-group-body {
+  background-color: var(--settings-card-bg);
+  border: 1px solid var(--settings-card-border);
+  border-radius: 10px;
+  box-shadow: var(--settings-card-shadow);
+  overflow: hidden;
+}
+
+.settings-group-body > * {
+  position: relative;
+}
+
+/* Hairline between rows, inset from the leading edge like macOS grouped lists. */
+.settings-group-body > * + *::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 0;
+  height: 1px;
+  background-color: var(--settings-row-border);
+  pointer-events: none;
+}
+
+.settings-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 44px;
+  box-sizing: border-box;
+  padding: 11px 14px;
+  background-color: transparent;
+  transition: opacity 0.2s ease;
+}
+
+.settings-item.is-disabled {
+  opacity: 0.5;
+}
+
+.settings-item-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.settings-item-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-item-label {
+  color: var(--settings-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.settings-item-description {
+  margin: 0;
+  color: var(--settings-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.settings-item-control {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-item-stacked .settings-item-control {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.settings-inline-status {
+  margin: 4px 0 0;
+  color: var(--settings-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.settings-placeholder {
+  color: var(--settings-text-secondary);
+  font-style: italic;
+  font-size: 12px;
+}
+
+/* ── Controls ────────────────────────────────────────────────────────────── */
+.settings-select {
+  min-width: 150px;
+  max-width: 220px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 28px 0 10px;
+  background-color: var(--settings-control-bg);
+  background-image: var(--settings-select-chevron);
+  background-position: right 9px center;
+  background-repeat: no-repeat;
+  background-size: 10px 14px;
+  border: 1px solid var(--settings-control-border);
+  border-radius: 7px;
+  box-shadow: var(--settings-control-shadow);
+  color: var(--settings-text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-select:hover {
+  border-color: var(--settings-control-border-hover);
+  background-color: var(--settings-control-bg-hover);
+}
+
+.settings-select:focus-visible {
+  border-color: var(--settings-control-border-focus);
+  box-shadow: var(--settings-focus-ring);
+}
+
+.settings-action-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  background-color: var(--settings-control-bg);
+  border: 1px solid var(--settings-control-border);
+  border-radius: 7px;
+  box-shadow: var(--settings-control-shadow);
+  color: var(--settings-text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+.settings-action-button .settings-glyph {
+  flex-shrink: 0;
+  font-size: 16px;
+}
+
+.settings-action-button:hover:not(:disabled) {
+  border-color: var(--settings-control-border-hover);
+  background-color: var(--settings-control-bg-hover);
+}
+
+.settings-action-button:focus-visible:not(:disabled) {
+  outline: none;
+  border-color: var(--settings-control-border-focus);
+  box-shadow: var(--settings-focus-ring);
+}
+
+.settings-action-button:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.settings-action-button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* Accent-tinted primary, the same treatment as the Assistant tab's connect buttons.
+   A tint (not a solid fill) keeps text readable with light accents such as Yellow. */
+.settings-action-button-primary {
+  background-color: var(--settings-primary-bg);
+  border-color: var(--settings-primary-border);
+}
+
+.settings-action-button-primary:hover:not(:disabled) {
+  background-color: var(--settings-primary-bg-hover);
+  border-color: color-mix(in srgb, var(--settings-accent) 45%, var(--settings-control-border));
+}
+
+.settings-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background-color: transparent;
+  color: var(--settings-text-secondary);
+  font-size: 17px;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-icon-button:hover:not(:disabled) {
+  color: var(--settings-text-primary);
+  background-color: var(--settings-icon-hover-bg);
+}
+
+.settings-icon-button:focus-visible:not(:disabled) {
+  outline: none;
+  box-shadow: var(--settings-focus-ring);
+}
+
+.settings-icon-button:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.settings-textarea {
+  width: 100%;
+  min-height: 112px;
+  padding: 10px 12px;
+  resize: vertical;
+  background-color: var(--settings-control-bg);
+  border: 1px solid var(--settings-control-border);
+  border-radius: 8px;
+  color: var(--settings-text-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  box-sizing: border-box;
+  overflow-y: auto;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-textarea::placeholder {
+  color: var(--settings-text-tertiary);
+}
+
+.settings-textarea:focus {
+  outline: none;
+  border-color: var(--settings-control-border-focus);
+  box-shadow: var(--settings-focus-ring);
+}
+
+/* Switch: macOS proportions, accent fill when on. */
+.settings-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.settings-switch input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.settings-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 2px;
+  border-radius: 999px;
+  background-color: var(--settings-switch-off);
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.settings-switch-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background-color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  transition: transform 0.2s cubic-bezier(0.3, 0.7, 0.4, 1);
+}
+
+.settings-switch input:checked + .settings-switch-track {
+  background-color: var(--settings-switch-on);
+}
+
+.settings-switch input:checked + .settings-switch-track .settings-switch-thumb {
+  transform: translateX(16px);
+}
+
+.settings-switch input:focus-visible + .settings-switch-track {
+  box-shadow: var(--settings-focus-ring);
+}
+
+.settings-switch input:disabled + .settings-switch-track {
+  opacity: 0.5;
+}
+
+.settings-switch:has(input:disabled) {
+  cursor: default;
+}
+
+/* Segmented control (e.g. text alignment). */
+.settings-segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background-color: var(--settings-control-bg);
+  border: 1px solid var(--settings-control-border);
+}
+
+.settings-segmented-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--settings-text-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-segmented-option:hover:not(:disabled):not(.is-selected) {
+  color: var(--settings-text-primary);
+}
+
+.settings-segmented-option.is-selected {
+  background-color: var(--settings-card-bg);
+  color: var(--settings-text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+[data-theme="dark"] .settings-segmented-option.is-selected {
+  background-color: #59595e;
+}
+
+.settings-segmented-option:focus-visible {
+  outline: none;
+  box-shadow: var(--settings-focus-ring);
+}
+
+.settings-segmented-option:disabled {
+  cursor: default;
+}
+
+.settings-segmented-icon {
+  display: inline-flex;
+  font-size: 15px;
+}
+
+/* Line glyphs (settingsIcons.tsx) inherit color and size from their container. */
+.settings-glyph {
+  display: block;
+  flex-shrink: 0;
+  overflow: visible;
+}

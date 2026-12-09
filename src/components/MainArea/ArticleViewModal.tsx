@@ -1,6 +1,6 @@
 import React from 'react';
 import { useFeedCollection, useFeedOverlay } from '@/contexts/FeedContext';
-import CloseIcon from '@mui/icons-material/Close';
+import { Close as CloseIcon } from '@/components/common/Icons';
 import './ArticleViewModal.css';
 
 interface ArticleViewModalProps {

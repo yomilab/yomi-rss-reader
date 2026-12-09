@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'motion/react';
-import CloseRoundedIcon from '@mui/icons-material/CloseRounded';
+import { CloseRounded as CloseRoundedIcon } from '@/components/common/Icons';
 import { isModalCloseShortcut, keybindingService } from '@/services/shortcuts/shortcutService';
 import './Modal.css';
 

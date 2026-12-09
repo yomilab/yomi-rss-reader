@@ -16,11 +16,12 @@ import {
  * Sidebar rows are built from the slim `feeds_library_sidebar_snapshot` (no blobs),
  * so favicons are hydrated after first paint through `feeds_get_favicons`.
  * Rows mounted in the same tick share one IPC; in-flight ids are deduped; the
- * resident set is an LRU capped at SIDEBAR_FAVICON_CACHE_MAX_ENTRIES (a `null`
+ * resident set is an LRU capped by entry count and retained string bytes (a `null`
  * entry remembers "stored flag set but no blob" so remounts do not re-ask).
  * One bus subscription keeps entries in step with favicon/emoji patches and deletes.
  */
 export const SIDEBAR_FAVICON_CACHE_MAX_ENTRIES = 300;
+export const SIDEBAR_FAVICON_CACHE_MAX_BYTES = 6 * 1024 * 1024;
 
 export type SidebarFaviconEntry = Required<Pick<Feed, 'favicon'>> &
   Pick<Feed, 'faviconHasTransparency' | 'faviconBgLight' | 'faviconBgDark'>;
@@ -41,6 +42,7 @@ const FAVICON_PATCH_FIELDS: Array<keyof FeedLibraryFeedPatchChanges> = [
 ];
 
 const entries = new Map<string, SidebarFaviconEntry | null>();
+let entryBytes = 0;
 const queued = new Map<string, Deferred>();
 const inFlight = new Map<string, Deferred>();
 // Ids patched/deleted while their batch was in flight: the IPC result is stale.
@@ -54,20 +56,35 @@ export const needsSidebarFavicon = (row: SidebarFaviconCandidate): boolean => (
   !row.favicon && !row.emoji && row.faviconStored === true
 );
 
-const remember = (id: string, entry: SidebarFaviconEntry | null): void => {
+const estimateBytes = (id: string, entry: SidebarFaviconEntry | null): number => 2 * (
+  id.length + (entry?.favicon.length ?? 0) + (entry?.faviconBgLight?.length ?? 0) + (entry?.faviconBgDark?.length ?? 0)
+);
+
+const deleteEntry = (id: string): void => {
+  const entry = entries.get(id);
+  if (entry === undefined) return;
+  entryBytes -= estimateBytes(id, entry);
   entries.delete(id);
+};
+
+const remember = (id: string, entry: SidebarFaviconEntry | null): void => {
+  deleteEntry(id);
+  const bytes = estimateBytes(id, entry);
+  if (bytes > SIDEBAR_FAVICON_CACHE_MAX_BYTES) return;
+
   entries.set(id, entry);
-  while (entries.size > SIDEBAR_FAVICON_CACHE_MAX_ENTRIES) {
+  entryBytes += bytes;
+  while (entries.size > SIDEBAR_FAVICON_CACHE_MAX_ENTRIES || entryBytes > SIDEBAR_FAVICON_CACHE_MAX_BYTES) {
     const oldest = entries.keys().next().value;
     if (oldest === undefined) {
       break;
     }
-    entries.delete(oldest);
+    deleteEntry(oldest);
   }
 };
 
 const forget = (id: string): void => {
-  entries.delete(id);
+  deleteEntry(id);
   if (inFlight.has(id)) {
     staleInFlight.add(id);
   }
@@ -270,7 +287,7 @@ export function rememberSidebarFavicon(feed: Pick<Feed, 'id'> & Partial<SidebarF
       faviconBgDark: feed.faviconBgDark,
     });
   } else {
-    entries.delete(feed.id);
+    deleteEntry(feed.id);
   }
 }
 
@@ -288,6 +305,7 @@ export function resetSidebarFaviconCacheForTests(): void {
     deferred.resolve(null);
   }
   entries.clear();
+  entryBytes = 0;
   queued.clear();
   inFlight.clear();
   staleInFlight.clear();

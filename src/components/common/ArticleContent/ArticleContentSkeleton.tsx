@@ -1,5 +1,6 @@
 import React from 'react';
 import { motion } from 'motion/react';
+import { SkeletonShimmer } from '@/components/common/SkeletonShimmer';
 import '../../MainArea/ArticleView.css';
 
 export const ArticleContentSkeleton: React.FC = () => {
@@ -27,6 +28,7 @@ export const ArticleContentSkeleton: React.FC = () => {
       exit={{ opacity: 0 }}
     >
       {paragraphs}
+      <SkeletonShimmer />
     </motion.div>
   );
 };

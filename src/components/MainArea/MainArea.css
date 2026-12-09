@@ -5,8 +5,6 @@
   flex-direction: column;
   overflow: hidden;
   background-color: transparent;
-  backdrop-filter: blur(40px);
-  -webkit-backdrop-filter: blur(40px);
   position: relative;
   z-index: 2;
   height: 100%;

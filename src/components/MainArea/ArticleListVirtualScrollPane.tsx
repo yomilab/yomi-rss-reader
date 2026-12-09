@@ -132,6 +132,33 @@ export const ArticleListVirtualScrollPane = memo(function ArticleListVirtualScro
   const previewImageScrollIdleTimerRef = useRef<number | null>(null);
   const scrollVelocitySampleRef = useRef<ArticleListScrollVelocitySample | null>(null);
   const scrollVelocityPxPerMsRef = useRef(0);
+  const committedArticleKeysRef = useRef({ current: filteredArticles });
+  const { articlesRef, articleIndexByHash } = useMemo(() => {
+    const previousRef = committedArticleKeysRef.current;
+    const previous = previousRef.current;
+    const byHash = new Map<string, number>();
+    let keysChanged = previous.length !== filteredArticles.length;
+    filteredArticles.forEach((article, index) => {
+      byHash.set(article.hash, index);
+      if (!keysChanged && previous[index].hash !== article.hash) keysChanged = true;
+    });
+    return {
+      articlesRef: keysChanged ? { current: filteredArticles } : previousRef,
+      articleIndexByHash: byHash,
+    };
+  }, [filteredArticles]);
+
+  useLayoutEffect(() => {
+    articlesRef.current = filteredArticles;
+    committedArticleKeysRef.current = articlesRef;
+  }, [articlesRef, filteredArticles]);
+
+  // The callback changes only with the key sequence. TanStack can keep its
+  // measurements on scroll and still recalculate when rows move or are replaced.
+  const getItemKey = useCallback(
+    (index: number) => articlesRef.current[index]?.hash ?? index,
+    [articlesRef],
+  );
 
   const hasMoreArticles = articleListHasMore({
     loadedCount: filteredArticles.length,
@@ -165,8 +192,8 @@ export const ArticleListVirtualScrollPane = memo(function ArticleListVirtualScro
         ? ARTICLE_LIST_ESTIMATED_ROW_HEIGHT
         : ARTICLE_LIST_DENSITY_ESTIMATED_ROW_HEIGHT[density]
     ),
-    overscan: deferPreviewImages ? 28 : 16,
-    getItemKey: (index) => filteredArticles[index]?.hash ?? index,
+    overscan: deferPreviewImages ? 16 : 10,
+    getItemKey,
     measureElement: measureArticleRowHeight,
   });
   const virtualItems = rowVirtualizer.getVirtualItems();
@@ -174,11 +201,9 @@ export const ArticleListVirtualScrollPane = memo(function ArticleListVirtualScro
   const lastVirtualIndex = virtualItems[virtualItems.length - 1]?.index ?? -1;
 
   const highlightedArticleHash = keyboardFocusHash ?? activeArticleHash;
-  const highlightedArticleIndex = useMemo(() => (
-    highlightedArticleHash
-      ? filteredArticles.findIndex((article) => article.hash === highlightedArticleHash)
-      : -1
-  ), [filteredArticles, highlightedArticleHash]);
+  const highlightedArticleIndex = highlightedArticleHash === null
+    ? -1
+    : articleIndexByHash.get(highlightedArticleHash) ?? -1;
   // The gliding block behind the highlighted row (R-07). The virtualizer knows
   // every row's offset, mounted or not, so the block can glide to a row that
   // is about to scroll into view.
@@ -188,11 +213,7 @@ export const ArticleListVirtualScrollPane = memo(function ArticleListVirtualScro
     virtualItems,
   );
   // One Tab stop for the whole list: the highlighted row, else the first row.
-  const tabStopHash = useMemo(() => (
-    highlightedArticleHash && filteredArticles.some((article) => article.hash === highlightedArticleHash)
-      ? highlightedArticleHash
-      : filteredArticles[0]?.hash ?? null
-  ), [filteredArticles, highlightedArticleHash]);
+  const tabStopHash = highlightedArticleIndex >= 0 ? highlightedArticleHash : filteredArticles[0]?.hash ?? null;
   // Rows mount in a window; screen readers get the real position and size.
   // While more pages can load the size is unknown (-1).
   const listSetSize = hasMoreArticles ? -1 : filteredArticles.length;
@@ -204,15 +225,12 @@ export const ArticleListVirtualScrollPane = memo(function ArticleListVirtualScro
     previousDensityRef.current = density;
 
     const listElement = articleListItemsRef.current;
-    const activeIndex = highlightedArticleHash
-      ? filteredArticles.findIndex((article) => article.hash === highlightedArticleHash)
-      : -1;
     const anchor = listElement
       ? captureArticleListScrollAnchor(
         rowVirtualizer.getVirtualItems(),
         listElement.scrollTop,
         listElement.clientHeight,
-        activeIndex,
+        highlightedArticleIndex,
       )
       : null;
 
@@ -243,41 +261,35 @@ export const ArticleListVirtualScrollPane = memo(function ArticleListVirtualScro
     rowVirtualizer.scrollToOffset(
       resolveArticleListAnchorScrollTop(anchor, anchorItem.start, anchorItem.size),
     );
-  }, [density, filteredArticles, highlightedArticleHash, rowVirtualizer]);
+  }, [density, highlightedArticleIndex, rowVirtualizer]);
 
   const ensureHashInView = useCallback((hash: string) => {
-    const index = filteredArticles.findIndex((article) => article.hash === hash);
-    if (index === -1) return;
+    const index = articleIndexByHash.get(hash);
+    if (index === undefined) return;
     if (!shouldScrollArticleIndexIntoView(index, firstVirtualIndex, lastVirtualIndex)) {
       return;
     }
     rowVirtualizer.scrollToIndex(index, { align: 'auto' });
-  }, [filteredArticles, firstVirtualIndex, lastVirtualIndex, rowVirtualizer]);
+  }, [articleIndexByHash, firstVirtualIndex, lastVirtualIndex, rowVirtualizer]);
 
   const scrollKeyboardFocusIntoView = useCallback((hash: string) => {
-    const index = filteredArticles.findIndex((article) => article.hash === hash);
-    if (index === -1) return;
+    const index = articleIndexByHash.get(hash);
+    if (index === undefined) return;
 
     const listElement = articleListItemsRef.current;
     if (!listElement) return;
-
-    const virtualRows = virtualItems.map((item) => ({
-      index: item.index,
-      start: item.start,
-      end: item.end,
-    }));
 
     if (!shouldScrollKeyboardFocusIntoView(
       index,
       listElement.scrollTop,
       listElement.clientHeight,
-      virtualRows,
+      virtualItems,
     )) {
       return;
     }
 
     rowVirtualizer.scrollToIndex(index, { align: 'auto' });
-  }, [filteredArticles, virtualItems, rowVirtualizer]);
+  }, [articleIndexByHash, virtualItems, rowVirtualizer]);
 
   const syncViewportSnapshot = useCallback((isAtTop: boolean, isScrolling = false, scrollTop?: number) => {
     const anchorHash = filteredArticles[firstVirtualIndex]?.hash ?? filteredArticles[0]?.hash ?? null;
@@ -357,6 +369,7 @@ export const ArticleListVirtualScrollPane = memo(function ArticleListVirtualScro
   useArticleListKeyboardNavigation({
     articleListRef,
     filteredArticles,
+    articleIndexByHash,
     keyboardFocusHash,
     activeArticleHash,
     articleViewOverlayPhase,

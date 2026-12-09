@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use tauri::State;
 
 use super::{
-    models::{bool_to_i64, to_optional_json_string, ArticleRecord},
+    feeds::get_list_feed_metadata,
+    models::{
+        bool_to_i64, retain_list_metadata, to_optional_json_string, ArticleRecord, ListFeedMetadata,
+    },
     search::{body_snippet, create_fts_prefix_query, search_meta_cte_sql, search_tier_sql},
     with_savepoint, DbState,
 };
@@ -29,6 +32,8 @@ pub struct ArticleQueryRequest {
     pub cursor_date: Option<String>,
     pub cursor_hash: Option<String>,
     pub include_total: Option<bool>,
+    pub count_only: Option<bool>,
+    pub omit_feed_favicons: Option<bool>,
     /// Today view: effective date within the last 24 hours, measured when the query runs.
     pub today: Option<bool>,
 }
@@ -43,13 +48,20 @@ fn today_cutoff(now: chrono::DateTime<chrono::Utc>) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArticleQueryResponse {
     pub articles: Vec<ArticleRecord>,
     pub total: i64,
     pub has_more: bool,
     pub cancelled: bool,
+    pub next_cursor_date: Option<String>,
+    pub next_cursor_hash: Option<String>,
+    /// Raw SQLite sort keys, parallel to articles. A retained or truncated list
+    /// may end on a different row than the page's original cursor.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sort_dates: Vec<Option<String>>,
+    pub feed_meta_by_id: HashMap<String, ListFeedMetadata>,
     /// Search only: article hash -> short excerpt of the body text for rows
     /// that matched in the body but not in title, description or author.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -83,7 +95,9 @@ pub async fn articles_query(
         .as_deref()
         .is_some_and(|text| !text.trim().is_empty());
     if !is_search {
-        return db.read(move |connection| query_articles(connection, request)).await;
+        return db
+            .read(move |connection| query_articles(connection, request))
+            .await;
     }
     let search_epoch = match request.search_epoch.as_deref() {
         Some(value) => value
@@ -93,16 +107,15 @@ pub async fn articles_query(
     };
 
     match db
-        .search_read(search_epoch, move |connection| query_articles(connection, request))
+        .search_read(search_epoch, move |connection| {
+            query_articles(connection, request)
+        })
         .await?
     {
         Some(response) => Ok(response),
         None => Ok(ArticleQueryResponse {
-            articles: Vec::new(),
-            total: 0,
-            has_more: false,
             cancelled: true,
-            search_snippets: HashMap::new(),
+            ..Default::default()
         }),
     }
 }
@@ -533,7 +546,13 @@ fn query_articles_at(
     request: ArticleQueryRequest,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ArticleQueryResponse, String> {
-    execute_article_query(connection, &request, true, now)
+    if request.count_only == Some(true) {
+        return execute_article_query(connection, &request, true, now);
+    }
+    // The row projection and feed dictionary must see the same feed rows.
+    with_savepoint(connection, "article_list_page", |connection| {
+        execute_article_query(connection, &request, true, now)
+    })
 }
 
 fn execute_article_query(
@@ -545,48 +564,73 @@ fn execute_article_query(
     let sql = build_article_query_sql(request, flag_fast_path, now)?;
     let total = if let Some(count_sql) = sql.count_sql.as_deref() {
         connection
-            .query_row(count_sql, params_from_iter(sql.count_bindings.iter()), |row| {
-                row.get::<_, i64>(0)
+            .prepare_cached(count_sql)
+            .and_then(|mut statement| {
+                statement.query_row(params_from_iter(sql.count_bindings.iter()), |row| {
+                    row.get(0)
+                })
             })
             .map_err(|error| format!("Failed to count articles: {error}"))?
     } else {
         0
     };
 
+    if request.count_only == Some(true) {
+        return Ok(ArticleQueryResponse {
+            total,
+            ..Default::default()
+        });
+    }
+
     let mut statement = connection
-        .prepare(&sql.data_sql)
+        .prepare_cached(&sql.data_sql)
         .map_err(|error| format!("Failed to prepare article query: {error}"))?;
     let is_search = sql.is_search;
-    let rows = statement
-        .query_map(params_from_iter(sql.data_bindings.iter()), |row| {
-            let tier = if is_search {
-                row.get::<_, i64>("search_tier")?
-            } else {
-                0
-            };
-            Ok((ArticleRecord::from_row(row)?, tier))
-        })
+    let mut rows = statement
+        .query(params_from_iter(sql.data_bindings.iter()))
         .map_err(|error| format!("Failed to query articles: {error}"))?;
-    let rows = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to read article row: {error}"))?;
+
+    let (articles, sort_dates, body_matches, has_more) = (|| -> rusqlite::Result<_> {
+        let mut articles = Vec::new();
+        let mut sort_dates = Vec::new();
+        let mut body_matches = Vec::new();
+        let limit = request.limit.and_then(|limit| usize::try_from(limit).ok());
+        while let Some(row) = rows.next()? {
+            if limit == Some(articles.len()) {
+                return Ok((articles, sort_dates, body_matches, true));
+            }
+            let mut article = ArticleRecord::from_row(row)?;
+            retain_list_metadata(&mut article.metadata);
+            if is_search && row.get::<_, i64>("search_tier")? == 1 {
+                body_matches.push(article.hash.clone());
+            }
+            articles.push(article);
+            sort_dates.push(row.get::<_, Option<String>>("sort_date")?);
+        }
+        Ok((articles, sort_dates, body_matches, false))
+    })()
+    .map_err(|error| format!("Failed to read article row: {error}"))?;
     let search_snippets = match request.search_text.as_deref() {
-        Some(search_text) if is_search => body_only_snippets(connection, &rows, search_text)?,
+        Some(search_text) if !body_matches.is_empty() => {
+            body_only_snippets(connection, &body_matches, search_text)?
+        }
         _ => HashMap::new(),
     };
-    let articles: Vec<ArticleRecord> = rows.into_iter().map(|(article, _)| article).collect();
-    let has_more = request
-        .limit
-        .map(|limit| {
-            articles.len() >= limit as usize && total > (request.offset.unwrap_or(0) + limit)
-        })
-        .unwrap_or(false);
+    let feed_meta_by_id = get_list_feed_metadata(
+        connection,
+        articles.iter().map(|article| article.feed_id.as_str()),
+        request.omit_feed_favicons == Some(true),
+    )?;
 
     Ok(ArticleQueryResponse {
+        next_cursor_date: sort_dates.last().cloned().flatten(),
+        next_cursor_hash: articles.last().map(|article| article.hash.clone()),
         articles,
+        sort_dates,
         total,
         has_more,
         cancelled: false,
+        feed_meta_by_id,
         search_snippets,
     })
 }
@@ -596,23 +640,20 @@ fn execute_article_query(
 /// itself never selects it.
 fn body_only_snippets(
     connection: &Connection,
-    rows: &[(ArticleRecord, i64)],
+    hashes: &[String],
     search_text: &str,
 ) -> Result<HashMap<String, String>, String> {
     let mut snippets = HashMap::new();
-    if rows.iter().all(|(_, tier)| *tier == 0) {
-        return Ok(snippets);
-    }
     let mut statement = connection
         .prepare_cached("SELECT content FROM articles WHERE hash = ?1")
         .map_err(|error| format!("Failed to prepare search excerpt query: {error}"))?;
-    for (article, _) in rows.iter().filter(|(_, tier)| *tier == 1) {
+    for hash in hashes {
         let content: Option<String> = statement
-            .query_row(params![article.hash], |row| row.get(0))
+            .query_row(params![hash], |row| row.get(0))
             .optional()
             .map_err(|error| format!("Failed to read search excerpt: {error}"))?;
         if let Some(snippet) = content.and_then(|content| body_snippet(&content, search_text)) {
-            snippets.insert(article.hash.clone(), snippet);
+            snippets.insert(hash.clone(), snippet);
         }
     }
     Ok(snippets)
@@ -704,8 +745,8 @@ fn build_article_query_sql(
         ));
     } else {
         if let Some(read) = read_filter {
-            conditions.push("a.read = ?".to_string());
-            bindings.push(Value::Integer(bool_to_i64(read)));
+            // A literal lets SQLite use the partial unread keyset index.
+            conditions.push(format!("a.read = {}", bool_to_i64(read)));
         }
         // Literal 0/1 (not a bound parameter) so the planner can pick the
         // partial `idx_articles_starred_date` / `idx_articles_saved_date`
@@ -791,11 +832,13 @@ fn build_article_query_sql(
                 // The aggregated sort date only exists after GROUP BY, so cursor
                 // paging filters in HAVING on the aggregate alias.
                 having_conditions.push(format!(
-                    "(sort_date {cursor_operator} ? OR (sort_date = ? AND article_hash > ?))"
+                    "(sort_date {cursor_operator}= ? AND (sort_date {cursor_operator} ? OR article_hash > ?))"
                 ));
             } else {
+                // The inclusive range is the index seek. Within the boundary
+                // date, hash breaks ties without asking SQLite to sort an OR union.
                 conditions.push(format!(
-                    "({sort_expr} {cursor_operator} ? OR ({sort_expr} = ? AND {sort_hash_expr} > ?))"
+                    "({sort_expr} {cursor_operator}= ? AND ({sort_expr} {cursor_operator} ? OR {sort_hash_expr} > ?))"
                 ));
             }
             bindings.push(Value::Text(cursor_date.clone()));
@@ -818,7 +861,11 @@ fn build_article_query_sql(
         if let Some(target) = target {
             let keyset = target.pop().expect("cursor condition was just added");
             let keyset_bindings = bindings.split_off(cursor_bindings_start);
-            let row_tier = if in_having { "search_tier" } else { tier.as_str() };
+            let row_tier = if in_having {
+                "search_tier"
+            } else {
+                tier.as_str()
+            };
             // A cursor row deleted since the last page resumes at tier 0.
             let cursor_tier =
                 format!("COALESCE((SELECT {cursor_row_tier} FROM articles c WHERE c.hash = ?), 0)");
@@ -863,8 +910,18 @@ fn build_article_query_sql(
     };
 
     let count_where = where_clause(&count_conditions);
-    let count_sql = (request.include_total != Some(false))
+    let count_sql = (request.count_only == Some(true) || request.include_total != Some(false))
         .then(|| format!("SELECT {count_expr} FROM {count_from_sql} {count_where}"));
+
+    if request.count_only == Some(true) {
+        return Ok(ArticleQuerySql {
+            is_search: search_tier.is_some(),
+            count_sql,
+            count_bindings,
+            data_sql: String::new(),
+            data_bindings: Vec::new(),
+        });
+    }
 
     let data_where = where_clause(&conditions);
     // Single-feed lists resolve metadata from the active subscription (afi), not the
@@ -874,6 +931,29 @@ fn build_article_query_sql(
     } else {
         "a.feed_id"
     };
+
+    let row_projection = r#"
+              a.title,
+              a.description,
+              '' AS content,
+              a.link,
+              a.author,
+              a.published_date,
+              a.fetched_date,
+              a.read,
+              a.starred,
+              a.saved,
+              a.saved_article_id,
+              a.last_read_at,
+              a.metadata_json,
+              CASE WHEN f.id IS NULL THEN a.feed_url END AS feed_url,
+              CASE WHEN f.id IS NULL THEN a.feed_title END AS feed_title,
+              CASE WHEN f.id IS NULL THEN a.feed_favicon END AS feed_favicon,
+              CASE WHEN f.id IS NULL THEN a.feed_favicon_has_transparency END AS feed_favicon_has_transparency,
+              CASE WHEN f.id IS NULL THEN a.feed_favicon_bg_light END AS feed_favicon_bg_light,
+              CASE WHEN f.id IS NULL THEN a.feed_favicon_bg_dark END AS feed_favicon_bg_dark,
+              CASE WHEN f.id IS NULL THEN a.feed_image END AS feed_image
+    "#;
 
     let mut data_sql = if grouped_source_fast_path {
         // Page keys from the covering feed-date index, then join metadata for
@@ -892,7 +972,10 @@ fn build_article_query_sql(
         let (page_tier_select, inner_tier_select, inner_tier_order) = match &search_query {
             Some(_) => (
                 "\n              page.search_tier AS search_tier,".to_string(),
-                format!("\n                MIN({}) AS search_tier,", search_tier_sql("search_article.rowid")),
+                format!(
+                    "\n                MIN({}) AS search_tier,",
+                    search_tier_sql("search_article.rowid")
+                ),
                 "search_tier ASC, ",
             ),
             None => (String::new(), String::new(), ""),
@@ -910,26 +993,8 @@ fn build_article_query_sql(
             SELECT{page_tier_select}
               a.hash,
               a.feed_id AS feed_id,
-              a.title,
-              a.description,
-              '' AS content,
-              a.link,
-              a.author,
-              a.published_date,
-              a.fetched_date,
-              a.read,
-              a.starred,
-              a.saved,
-              a.saved_article_id,
-              a.last_read_at,
-              a.metadata_json,
-              COALESCE(f.url, a.feed_url) AS feed_url,
-              COALESCE(f.title, a.feed_title) AS feed_title,
-              COALESCE(f.favicon, a.feed_favicon) AS feed_favicon,
-              COALESCE(f.favicon_has_transparency, a.feed_favicon_has_transparency) AS feed_favicon_has_transparency,
-              COALESCE(f.favicon_bg_light, a.feed_favicon_bg_light) AS feed_favicon_bg_light,
-              COALESCE(f.favicon_bg_dark, a.feed_favicon_bg_dark) AS feed_favicon_bg_dark,
-              COALESCE(f.image, a.feed_image) AS feed_image
+              page.sort_date,
+              {row_projection}
             FROM (
               SELECT
                 afi.article_hash AS article_hash,{inner_tier_select}
@@ -948,7 +1013,10 @@ fn build_article_query_sql(
             ""
         };
         let (tier_select, tier_order) = match &search_tier {
-            Some(tier) => (format!("\n              {tier} AS search_tier,"), "search_tier ASC, "),
+            Some(tier) => (
+                format!("\n              {tier} AS search_tier,"),
+                "search_tier ASC, ",
+            ),
             None => (String::new(), ""),
         };
         format!(
@@ -956,26 +1024,8 @@ fn build_article_query_sql(
             SELECT{tier_select}
               a.hash,
               {display_feed_id_sql} AS feed_id,
-              a.title,
-              a.description,
-              '' AS content,
-              a.link,
-              a.author,
-              a.published_date,
-              a.fetched_date,
-              a.read,
-              a.starred,
-              a.saved,
-              a.saved_article_id,
-              a.last_read_at,
-              a.metadata_json,
-              COALESCE(f.url, a.feed_url) AS feed_url,
-              COALESCE(f.title, a.feed_title) AS feed_title,
-              COALESCE(f.favicon, a.feed_favicon) AS feed_favicon,
-              COALESCE(f.favicon_has_transparency, a.feed_favicon_has_transparency) AS feed_favicon_has_transparency,
-              COALESCE(f.favicon_bg_light, a.feed_favicon_bg_light) AS feed_favicon_bg_light,
-              COALESCE(f.favicon_bg_dark, a.feed_favicon_bg_dark) AS feed_favicon_bg_dark,
-              COALESCE(f.image, a.feed_image) AS feed_image
+              {sort_expr} AS sort_date,
+              {row_projection}
             FROM {from_sql}
             LEFT JOIN feeds f ON f.id = {display_feed_id_sql}
             {data_where}{group_by}
@@ -985,12 +1035,18 @@ fn build_article_query_sql(
     };
 
     if let Some(search_query) = &search_query {
-        data_sql.insert_str(0, &search_meta_cte_sql("articles_search", search_query));
+        let (cte, meta_query) = search_meta_cte_sql("articles_search", search_query);
+        data_sql.insert_str(0, &cte);
+        bindings.insert(0, Value::Text(meta_query));
     }
 
     if let Some(limit) = request.limit {
         data_sql.push_str(" LIMIT ?");
-        bindings.push(Value::Integer(limit));
+        bindings.push(Value::Integer(if limit < 0 {
+            limit
+        } else {
+            limit.saturating_add(1)
+        }));
         if let Some(offset) = request.offset {
             data_sql.push_str(" OFFSET ?");
             bindings.push(Value::Integer(offset));
@@ -1076,6 +1132,9 @@ pub fn insert_articles_batch(
     connection: &Connection,
     articles: &[ArticleRecord],
 ) -> Result<i64, String> {
+    if articles.is_empty() {
+        return Ok(0);
+    }
     let article_sql = r#"
         INSERT OR IGNORE INTO articles (
           hash, feed_id, title, description, content, link, author,
@@ -1100,12 +1159,17 @@ pub fn insert_articles_batch(
     // FTS trigger fsync per row) and all-or-nothing on error. Nests inside the
     // per-feed store transaction.
     with_savepoint(connection, "insert_articles_batch", |connection| {
+        let mut insert_article = connection
+            .prepare_cached(article_sql)
+            .map_err(|error| format!("Failed to prepare article insert: {error}"))?;
+        let mut insert_feed_item = connection
+            .prepare_cached(feed_item_sql)
+            .map_err(|error| format!("Failed to prepare article/feed mapping insert: {error}"))?;
         let mut inserted = 0;
         for article in articles {
             let metadata_json = to_optional_json_string(&article.metadata)?;
-            let article_changes = connection
+            let article_changes = insert_article
                 .execute(
-                    article_sql,
                     params![
                         article.hash,
                         article.feed_id,
@@ -1135,8 +1199,8 @@ pub fn insert_articles_batch(
 
             let is_feed_article = article.feed_id != "clipboard" && article.feed_id != "saved";
             let mapping_changes = if is_feed_article {
-                connection
-                    .execute(feed_item_sql, params![article.feed_id, article.hash])
+                insert_feed_item
+                    .execute(params![article.feed_id, article.hash])
                     .map_err(|error| format!("Failed to insert article/feed mapping: {error}"))?
             } else {
                 0
@@ -1149,6 +1213,39 @@ pub fn insert_articles_batch(
 
         Ok(inserted)
     })
+}
+
+/// Filter linked articles before serializing metadata or binding any insert.
+/// A canonical row owned by another feed still needs a new membership here.
+pub(crate) fn retain_new_feed_memberships(
+    connection: &Connection,
+    feed_id: &str,
+    articles: &mut Vec<ArticleRecord>,
+) -> Result<(), String> {
+    if matches!(feed_id, "clipboard" | "saved") {
+        return Ok(());
+    }
+
+    let mut known = std::collections::HashSet::with_capacity(articles.len());
+    for batch in articles.chunks(500) {
+        let placeholders = repeat_placeholders(batch.len());
+        let mut statement = connection
+            .prepare_cached(&format!(
+                "SELECT article_hash FROM article_feed_items
+                 WHERE feed_id = ? AND article_hash IN ({placeholders})"
+            ))
+            .map_err(|error| format!("Failed to prepare feed membership lookup: {error}"))?;
+        let params =
+            std::iter::once(feed_id).chain(batch.iter().map(|article| article.hash.as_str()));
+        let rows = statement
+            .query_map(params_from_iter(params), |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Failed to query existing feed memberships: {error}"))?;
+        for row in rows {
+            known.insert(row.map_err(|error| format!("Failed to read feed membership: {error}"))?);
+        }
+    }
+    articles.retain(|article| known.insert(article.hash.clone()));
+    Ok(())
 }
 
 pub fn delete_articles_by_feed(
@@ -1174,6 +1271,16 @@ pub fn delete_articles_by_feeds(
     delete_article_feed_mappings(&transaction, feed_ids)?;
     let deleted_hashes = collect_orphan_unsaved_hashes(&transaction)?;
     delete_orphan_unsaved_articles(&transaction)?;
+    let placeholders = numbered_feed_id_in_list(feed_ids);
+    transaction
+        .execute(
+            &format!(
+                "UPDATE feeds SET last_body_hash = NULL, etag = NULL, last_modified_header = NULL,
+                 article_count = 0, unread_count = 0 WHERE id IN ({placeholders})"
+            ),
+            params_from_iter(feed_ids.iter()),
+        )
+        .map_err(|error| format!("Failed to invalidate cleared feeds: {error}"))?;
 
     transaction
         .commit()
@@ -1512,6 +1619,7 @@ mod tests {
                 cursor_hash: None,
                 include_total: Some(false),
                 today: None,
+                ..Default::default()
             },
         )
         .expect("query station search");
@@ -1674,6 +1782,7 @@ mod tests {
             cursor_hash: cursor_hash.map(str::to_string),
             include_total: Some(true),
             today: None,
+            ..Default::default()
         }
     }
 
@@ -2056,6 +2165,7 @@ mod tests {
             cursor_hash: None,
             include_total: Some(true),
             today: None,
+            ..Default::default()
         }
     }
 
@@ -2082,6 +2192,212 @@ mod tests {
             sql.count_sql.as_deref().expect("count sql"),
             &sql.count_bindings,
         )
+    }
+
+    #[test]
+    fn deep_date_cursors_seek_composite_indexes_without_sorting() {
+        let connection = setup_connection();
+        insert_feed(&connection, "f1");
+        connection.execute_batch(
+            "WITH RECURSIVE seed(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seed WHERE n < 4000)
+             INSERT INTO articles (hash, feed_id, fetched_date, read)
+               SELECT printf('h%04d', n), 'f1', printf('%04d', n / 10), n % 5 != 0 FROM seed;
+             INSERT INTO article_feed_items (feed_id, article_hash, fetched_date)
+               SELECT feed_id, hash, fetched_date FROM articles;
+             ANALYZE;",
+        ).unwrap();
+
+        for (read, feed_id, index) in [
+            (None, None, "idx_articles_effective_date_hash"),
+            (Some(false), None, "idx_articles_unread_date_hash"),
+            (None, Some("f1"), "idx_article_feed_items_feed_date"),
+        ] {
+            let request = ArticleQueryRequest {
+                read,
+                feed_id: feed_id.map(str::to_string),
+                cursor_date: Some("0010".to_string()),
+                cursor_hash: Some("h0100".to_string()),
+                include_total: Some(false),
+                ..list_request()
+            };
+            let plan = data_plan(&connection, &request);
+            assert!(
+                plan.contains("SEARCH") && plan.contains(index) && plan.contains("<expr><?"),
+                "{plan}"
+            );
+            assert!(
+                !plan.contains("MULTI-INDEX OR") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn count_only_skips_the_page_and_counts_all_matches() {
+        let connection = setup_connection();
+        insert_feed(&connection, "f1");
+        for (hash, read) in [("a", 0), ("b", 0), ("c", 1)] {
+            insert_library_article(&connection, hash, "f1", read, None);
+        }
+        let request = ArticleQueryRequest {
+            count_only: Some(true),
+            read: Some(false),
+            include_total: Some(false),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let sql = build_article_query_sql(&request, true, fixed_now()).unwrap();
+        assert!(sql.data_sql.is_empty());
+        let page = query_articles(&connection, request).unwrap();
+        assert_eq!(page.total, 2);
+        assert!(page.articles.is_empty() && page.sort_dates.is_empty() && !page.has_more);
+        assert!(page.next_cursor_hash.is_none());
+    }
+
+    #[test]
+    fn fetched_sort_uses_the_raw_subscription_cursor_without_a_count() {
+        let connection = setup_connection();
+        insert_feed(&connection, "f1");
+        insert_feed(&connection, "f2");
+        connection.execute_batch(
+            "INSERT INTO articles (hash, feed_id, published_date, fetched_date) VALUES
+                ('a', 'f1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('b', 'f1', '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z');
+             INSERT INTO article_feed_items (feed_id, article_hash, published_date, fetched_date) VALUES
+                ('f2', 'a', '2026-01-01T00:00:00Z', '2026-01-03T00:00:00.100Z'),
+                ('f2', 'b', '2026-01-03T00:00:00Z', '2026-01-03T00:00:00.010Z');",
+        ).unwrap();
+        let request = ArticleQueryRequest {
+            feed_id: Some("f2".to_string()),
+            sort_field: Some("fetched_date".to_string()),
+            include_total: Some(false),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let page = execute_article_query(&connection, &request, true, fixed_now()).unwrap();
+        assert_eq!(page.total, 0);
+        assert!(page.has_more);
+        assert_eq!(page.next_cursor_hash.as_deref(), Some("a"));
+        assert_eq!(
+            page.next_cursor_date.as_deref(),
+            Some("2026-01-03T00:00:00.100Z")
+        );
+        assert_eq!(page.next_cursor_date.as_ref(), page.sort_dates[0].as_ref());
+
+        let last = query_articles(
+            &connection,
+            ArticleQueryRequest {
+                cursor_date: page.next_cursor_date,
+                cursor_hash: page.next_cursor_hash,
+                ..request
+            },
+        )
+        .unwrap();
+        assert_eq!(last.articles[0].hash, "b");
+        assert!(!last.has_more);
+    }
+
+    #[test]
+    fn list_projection_shares_the_favicon_and_preserves_orphan_fallbacks() {
+        let connection = setup_connection();
+        insert_feed(&connection, "owner");
+        insert_feed(&connection, "view");
+        let icon = format!("data:image/png;base64,{}", "x".repeat(16_384));
+        connection
+            .execute(
+                "UPDATE feeds SET favicon = ?1, emoji = 'V' WHERE id = 'view'",
+                params![icon],
+            )
+            .unwrap();
+        connection.execute_batch(
+            "WITH RECURSIVE seed(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seed WHERE n < 100)
+             INSERT INTO articles (hash, feed_id, fetched_date, metadata_json, feed_favicon)
+               SELECT printf('h%03d', n), 'owner', '2026-01-01',
+                 '{\"summary\":\"extra\",\"leadImage\":\"https://example.com/image\",\"enclosures\":[{\"url\":\"audio\"}]}',
+                 'stale-owner'
+               FROM seed;
+             INSERT INTO article_feed_items (feed_id, article_hash, fetched_date)
+               SELECT 'view', hash, fetched_date FROM articles;
+             PRAGMA foreign_keys = OFF;
+             INSERT INTO articles (hash, feed_id, fetched_date, feed_title, feed_favicon)
+               VALUES ('orphan', 'missing', '2026-02-01', 'Deleted feed', 'data:orphan');",
+        ).unwrap();
+        let page = query_articles(
+            &connection,
+            ArticleQueryRequest {
+                feed_id: Some("view".to_string()),
+                limit: Some(100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.articles.len(), 100);
+        assert_eq!(page.feed_meta_by_id.len(), 1);
+        assert_eq!(
+            page.feed_meta_by_id["view"].favicon.as_deref(),
+            Some(icon.as_str())
+        );
+        assert_eq!(page.feed_meta_by_id["view"].emoji.as_deref(), Some("V"));
+        assert!(page
+            .articles
+            .iter()
+            .all(|row| row.feed_id == "view" && row.feed_favicon.is_none()));
+        assert_eq!(
+            page.articles[0].metadata,
+            Some(serde_json::json!({
+                "leadImage": "https://example.com/image", "enclosures": [{"url": "audio"}],
+            }))
+        );
+        let json = serde_json::to_value(&page).unwrap();
+        assert!(json["articles"][0].get("feedFavicon").is_none());
+        let mut repeated = page.articles.clone();
+        for row in &mut repeated {
+            row.feed_favicon = Some(icon.clone());
+        }
+        assert!(
+            serde_json::to_vec(&page).unwrap().len()
+                < serde_json::to_vec(&repeated).unwrap().len() / 8
+        );
+
+        let orphans = query_articles(
+            &connection,
+            ArticleQueryRequest {
+                limit: Some(1),
+                omit_feed_favicons: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            orphans.articles[0].feed_favicon.as_deref(),
+            Some("data:orphan")
+        );
+        assert_eq!(
+            orphans.articles[0].feed_title.as_deref(),
+            Some("Deleted feed")
+        );
+        assert!(!orphans.feed_meta_by_id.contains_key("missing"));
+
+        let omit = || {
+            query_articles(
+                &connection,
+                ArticleQueryRequest {
+                    feed_id: Some("view".to_string()),
+                    omit_feed_favicons: Some(true),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert!(omit().feed_meta_by_id["view"].favicon_stored);
+        assert!(omit().feed_meta_by_id["view"].favicon.is_none());
+        connection
+            .execute("UPDATE feeds SET favicon = NULL WHERE id = 'view'", [])
+            .unwrap();
+        let cleared = omit();
+        assert!(!cleared.feed_meta_by_id["view"].favicon_stored);
+        assert!(cleared.articles[0].feed_favicon.is_none());
     }
 
     #[test]
@@ -2121,6 +2437,28 @@ mod tests {
         }
         let count = count_plan(&connection, &library);
         assert!(count.contains("articles_search VIRTUAL TABLE INDEX"), "{count}");
+    }
+
+    #[test]
+    fn search_terms_change_bindings_without_changing_the_prepared_statement() {
+        let search = |text: &str| {
+            build_article_query_sql(
+                &ArticleQueryRequest {
+                    search_text: Some(text.to_string()),
+                    ..list_request()
+                },
+                true,
+                fixed_now(),
+            )
+            .unwrap()
+        };
+        let first = search("kestrel");
+        let second = search("O'Brien");
+        assert_eq!(first.data_sql, second.data_sql);
+        assert_eq!(first.count_sql, second.count_sql);
+        assert_ne!(first.data_bindings, second.data_bindings);
+        assert_ne!(first.count_bindings, second.count_bindings);
+        assert!(first.data_sql.matches("MATCH ?").count() >= 2);
     }
 
     #[test]
@@ -2358,6 +2696,7 @@ mod tests {
                 cursor_hash: cursor.as_ref().map(|(_, hash)| hash.clone()),
                 include_total: Some(total.is_none()),
                 today: base.today,
+                ..Default::default()
             };
             let page = execute_article_query(connection, &request, flag_fast_path, chrono::Utc::now())
                 .expect("query page");

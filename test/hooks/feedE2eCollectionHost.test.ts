@@ -12,7 +12,10 @@ describe('Feed e2e collection host', () => {
 
   it('hosts probes and commands under FeedProvider in the main renderer', () => {
     const rendererSrc = readFileSync(join(process.cwd(), 'src/renderer.tsx'), 'utf8');
-    expect(rendererSrc).toMatch(/FeedE2eCollectionHost/);
+    const mainRoute = readFileSync(join(process.cwd(), 'src/windows/MainRoute.tsx'), 'utf8');
+    expect(rendererSrc).toMatch(/main: \(\) => import\("\.\/windows\/MainRoute"\)/);
+    expect(rendererSrc).not.toMatch(/FeedE2eCollectionHost|FeedProvider/);
+    expect(mainRoute).toMatch(/<FeedProvider>[\s\S]*<FeedE2eCollectionHost \/>[\s\S]*<\/FeedProvider>/);
 
     const hostSrc = readFileSync(join(process.cwd(), 'src/hooks/FeedE2eCollectionHost.tsx'), 'utf8');
     expect(hostSrc).toMatch(/useE2eUiProbes/);

@@ -1,8 +1,13 @@
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PayloadLoadTimeoutError,
+  useSecondaryWindowPayload,
   withTimeout,
 } from '@/hooks/useSecondaryWindowPayload';
+
+const { listen } = vi.hoisted(() => ({ listen: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 describe('withTimeout', () => {
   afterEach(() => {
@@ -24,4 +29,31 @@ describe('withTimeout', () => {
   it('passes through when timeoutMs is not positive', async () => {
     await expect(withTimeout(Promise.resolve('ok'), 0)).resolves.toBe('ok');
   });
+});
+
+it('keeps its listener through reopening and ignores a late first payload', async () => {
+  let reopen: (() => void) | undefined;
+  let resolveFirst: ((payload: string) => void) | undefined;
+  const first = new Promise<string>((resolve) => { resolveFirst = resolve; });
+  const loadPayload = vi.fn()
+    .mockReturnValueOnce(first)
+    .mockResolvedValueOnce('reopened payload');
+  listen.mockImplementation(async (_event: string, onOpen: () => void) => {
+    reopen = onOpen;
+    return () => {};
+  });
+
+  const { result } = renderHook(() => useSecondaryWindowPayload({
+    eventName: 'article-window:open',
+    loadPayload,
+    logCategory: 'ArticleWindow',
+    emptyMessage: 'Failed to load payload',
+  }));
+
+  await waitFor(() => expect(loadPayload).toHaveBeenCalledOnce());
+  await act(async () => { reopen?.(); });
+  expect(result.current.payload).toBe('reopened payload');
+  await act(async () => { resolveFirst?.('old payload'); });
+  expect(result.current.payload).toBe('reopened payload');
+  expect(listen).toHaveBeenCalledOnce();
 });

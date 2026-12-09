@@ -2,11 +2,8 @@ mod accept_language;
 mod errors;
 
 use accept_language::browser_accept_language;
-use errors::{
-    feed_body_too_large_error, feed_http_status_error, feed_network_error,
-    feed_request_cancelled_error,
-};
-use futures_util::{future::{AbortHandle, Abortable}, StreamExt};
+use errors::{feed_body_too_large_error, feed_http_status_error, feed_network_error};
+use futures_util::future::{AbortHandle, Abortable};
 use once_cell::sync::Lazy;
 use reqwest::{
     header::{
@@ -17,20 +14,44 @@ use reqwest::{
     StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+pub(crate) use errors::{feed_request_cancelled_error, is_feed_request_cancelled};
 
 static ACTIVE_REQUESTS: Lazy<Mutex<HashMap<String, AbortHandle>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
-const FEED_FETCH_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+const FEED_FETCH_TIMEOUT_MS: u64 = 5_000;
 const MAX_DATA_URL_BYTES: u64 = 1024 * 1024;
 const MAX_PDF_INLINE_BYTES: u64 = 25 * 1024 * 1024;
 const FEED_BODY_HARD_CAP_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_HTML_BYTES: u64 = 32 * 1024 * 1024;
 const FEED_BODY_SOFT_WARN_BYTES: u64 = 10 * 1024 * 1024;
 const PDF_MAGIC: &[u8] = b"%PDF-";
 const CHROME_LIKE_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 YomiReader/0.1";
+
+pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .tcp_keepalive(Duration::from_secs(15))
+                .build()
+                .map_err(|error| format!("Failed to create HTTP client: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +67,8 @@ pub struct FeedFetchWithCacheRequest {
 #[serde(rename_all = "camelCase")]
 pub struct FeedFetchWithCacheResponse {
     pub data: Option<String>,
+    #[serde(skip)]
+    pub(crate) effective_charset: Option<&'static str>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub not_modified: bool,
@@ -203,14 +226,6 @@ fn resolve_resource_type(content_type: &str, url: &str) -> ResourceType {
     categorized
 }
 
-async fn drain_response_body(response: reqwest::Response) -> Result<(), String> {
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        chunk.map_err(|error| format!("Failed to drain HTTP response body: {error}"))?;
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy)]
 struct FeedBodyLimits {
     hard_cap_bytes: u64,
@@ -223,12 +238,16 @@ enum FeedBodyReadError {
         bytes_read: u64,
         cap_reason: &'static str,
     },
-    Network(String),
+    Network(reqwest::Error),
+}
+
+pub(crate) fn feed_body_hard_cap_bytes() -> u64 {
+    read_env_u64("KIJI_FEED_BODY_HARD_CAP_BYTES", FEED_BODY_HARD_CAP_BYTES)
 }
 
 fn feed_body_limits() -> FeedBodyLimits {
     FeedBodyLimits {
-        hard_cap_bytes: read_env_u64("KIJI_FEED_BODY_HARD_CAP_BYTES", FEED_BODY_HARD_CAP_BYTES),
+        hard_cap_bytes: feed_body_hard_cap_bytes(),
         soft_warn_bytes: read_env_u64("KIJI_FEED_BODY_SOFT_WARN_BYTES", FEED_BODY_SOFT_WARN_BYTES),
     }
 }
@@ -242,55 +261,65 @@ fn read_env_u64(name: &str, default: u64) -> u64 {
 }
 
 fn would_exceed_cap(current_len: usize, chunk_len: usize, hard_cap: u64) -> bool {
-    current_len as u64 + chunk_len as u64 > hard_cap
+    (current_len as u64).saturating_add(chunk_len as u64) > hard_cap
 }
 
-async fn read_feed_body_with_limits(
-    response: reqwest::Response,
+async fn read_body_with_limits(
+    mut response: reqwest::Response,
     content_length_header: Option<u64>,
     hard_cap: u64,
-) -> Result<(Vec<u8>, u64), FeedBodyReadError> {
-    if let Some(content_length) = content_length_header {
-        if content_length > hard_cap {
-            if let Err(error) = drain_response_body(response).await {
-                return Err(FeedBodyReadError::Network(error));
-            }
-            return Err(FeedBodyReadError::TooLarge {
-                bytes_read: content_length,
-                cap_reason: "content-length-header",
-            });
-        }
+    sniff_pdf: bool,
+) -> Result<Vec<u8>, FeedBodyReadError> {
+    if let Some(content_length) = content_length_header.filter(|length| *length > hard_cap) {
+        return Err(FeedBodyReadError::TooLarge {
+            bytes_read: content_length,
+            cap_reason: "content-length-header",
+        });
     }
 
-    let mut stream = response.bytes_stream();
     let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                return Err(FeedBodyReadError::Network(format!(
-                    "Failed to read HTTP response body: {error}"
-                )));
-            }
-        };
+    // reqwest's per-request deadline stays attached to the response body.
+    while let Some(chunk) = response.chunk().await.map_err(FeedBodyReadError::Network)? {
+        if sniff_pdf
+            && body.len() < PDF_MAGIC.len()
+            && PDF_MAGIC
+                .strip_prefix(body.as_slice())
+                .is_some_and(|rest| chunk.starts_with(rest))
+        {
+            return Ok(PDF_MAGIC.to_vec());
+        }
         if would_exceed_cap(body.len(), chunk.len(), hard_cap) {
-            while let Some(rest) = stream.next().await {
-                if let Err(error) = rest {
-                    return Err(FeedBodyReadError::Network(format!(
-                        "Failed to drain HTTP response body: {error}"
-                    )));
-                }
-            }
             return Err(FeedBodyReadError::TooLarge {
-                bytes_read: body.len() as u64 + chunk.len() as u64,
+                bytes_read: (body.len() as u64).saturating_add(chunk.len() as u64),
                 cap_reason: "streaming-body",
             });
+        }
+        if body.capacity() - body.len() < chunk.len() {
+            // Vec's default doubling could allocate past the configured cap.
+            let capacity = (body.capacity() as u64)
+                .saturating_mul(2)
+                .max((body.len() + chunk.len()) as u64)
+                .min(hard_cap);
+            body.reserve_exact(capacity as usize - body.len());
         }
         body.extend_from_slice(&chunk);
     }
 
-    let bytes_read = body.len() as u64;
-    Ok((body, bytes_read))
+    Ok(body)
+}
+
+pub(crate) async fn read_capped_body(
+    response: reqwest::Response,
+    max_bytes: u64,
+    cap_error: &str,
+) -> Result<Vec<u8>, String> {
+    let content_length = response.content_length();
+    read_body_with_limits(response, content_length, max_bytes, false)
+        .await
+        .map_err(|error| match error {
+            FeedBodyReadError::Network(error) => feed_network_error(error),
+            FeedBodyReadError::TooLarge { .. } => cap_error.to_string(),
+        })
 }
 
 fn log_feed_fetch_attribution(
@@ -302,29 +331,15 @@ fn log_feed_fetch_attribution(
     cap_reason: Option<&str>,
     soft_warn: bool,
 ) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("KIJI_FEED_FETCH_ATTRIBUTION").as_deref() == Ok("1"))
+    {
+        return;
+    }
     eprintln!(
         "[FeedFetchAttribution] url={url} status={status} contentLengthHeader={content_length_header:?} bytesRead={bytes_read} durationMs={duration_ms} capReason={} softWarn={soft_warn}",
         cap_reason.unwrap_or("none")
     );
-}
-
-async fn read_html_safe_body(response: reqwest::Response) -> Result<(ResourceType, String), String> {
-    let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("Failed to read HTTP response body: {error}"))?;
-        if body.is_empty() && chunk.len() >= PDF_MAGIC.len() && chunk.starts_with(PDF_MAGIC) {
-            while let Some(rest) = stream.next().await {
-                let _ = rest.map_err(|error| format!("Failed to drain HTTP response body: {error}"))?;
-            }
-            return Ok((ResourceType::Pdf, String::new()));
-        }
-        body.extend_from_slice(&chunk);
-    }
-
-    let html = decode_body_text(body, None, BodyKind::Html);
-    Ok((ResourceType::Html, html))
 }
 
 const XML_DECLARATION_SNIFF_BYTES: usize = 1024;
@@ -342,7 +357,11 @@ enum BodyKind {
 /// naming a non-UTF-8 encoding is rewritten to UTF-8 because the returned
 /// text is UTF-8 and feed-rs (quick-xml `encoding`) would otherwise re-decode
 /// it with the stale declared encoding.
-fn decode_body_text(body: Vec<u8>, content_type: Option<&str>, kind: BodyKind) -> String {
+fn decode_body_text(
+    body: Vec<u8>,
+    content_type: Option<&str>,
+    kind: BodyKind,
+) -> (String, &'static str) {
     use crate::diagnostics::robustness::{record, RobustnessCounter};
 
     let (encoding, bom_len) = match encoding_rs::Encoding::for_bom(&body) {
@@ -377,7 +396,7 @@ fn decode_body_text(body: Vec<u8>, content_type: Option<&str>, kind: BodyKind) -
     if kind == BodyKind::Xml {
         rewrite_xml_declaration_to_utf8(&mut text);
     }
-    text
+    (text, encoding.name())
 }
 
 fn charset_from_content_type(content_type: &str) -> Option<&'static encoding_rs::Encoding> {
@@ -503,12 +522,7 @@ fn html_fetch_headers() -> HeaderMap {
 async fn fetch_html_safe(url: String, timeout: Option<u64>) -> Result<FetchHtmlSafeResponse, String> {
     validate_http_url(&url)?;
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|error| format!("Failed to create HTTP client: {error}"))?;
-
-    let response = client
+    let response = shared_http_client()?
         .get(&url)
         .headers(html_fetch_headers())
         .timeout(Duration::from_millis(timeout.unwrap_or(DEFAULT_TIMEOUT_MS)))
@@ -533,7 +547,6 @@ async fn fetch_html_safe(url: String, timeout: Option<u64>) -> Result<FetchHtmlS
     let resource_type = resolve_resource_type(&content_type, &url);
 
     if resource_type != ResourceType::Html {
-        drain_response_body(response).await?;
         return Ok(FetchHtmlSafeResponse {
             resource_type,
             content_type,
@@ -541,24 +554,25 @@ async fn fetch_html_safe(url: String, timeout: Option<u64>) -> Result<FetchHtmlS
         });
     }
 
-    if content_type.is_empty() {
-        let (resolved, html) = read_html_safe_body(response).await?;
+    let sniff_pdf = content_type.is_empty();
+    let content_length = response.content_length();
+    let body = read_body_with_limits(response, content_length, MAX_HTML_BYTES, sniff_pdf)
+        .await
+        .map_err(|error| match error {
+            FeedBodyReadError::Network(error) => feed_network_error(error),
+            FeedBodyReadError::TooLarge { bytes_read, .. } => {
+                feed_body_too_large_error(bytes_read, MAX_HTML_BYTES, content_length)
+            }
+        })?;
+    if sniff_pdf && body.starts_with(PDF_MAGIC) {
         return Ok(FetchHtmlSafeResponse {
-            resource_type: resolved,
+            resource_type: ResourceType::Pdf,
             content_type,
-            html: if resolved == ResourceType::Html {
-                Some(html)
-            } else {
-                None
-            },
+            html: None,
         });
     }
 
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Failed to read HTTP response body: {error}"))?;
-    let html = decode_body_text(Vec::from(body), Some(&content_type), BodyKind::Html);
+    let (html, _) = decode_body_text(body, Some(&content_type), BodyKind::Html);
 
     Ok(FetchHtmlSafeResponse {
         resource_type: ResourceType::Html,
@@ -571,29 +585,36 @@ pub async fn fetch_with_cache(
     request: FeedFetchWithCacheRequest,
 ) -> Result<FeedFetchWithCacheResponse, String> {
     validate_http_url(&request.url)?;
+    with_abortable_request(request.request_id.clone(), execute_fetch(request)).await
+}
 
+struct ActiveRequest(Option<String>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        if let Some(request_id) = &self.0 {
+            let _ = ACTIVE_REQUESTS
+                .lock()
+                .map(|mut requests| requests.remove(request_id));
+        }
+    }
+}
+
+async fn with_abortable_request<T>(
+    request_id: Option<String>,
+    future: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    if let Some(request_id) = &request.request_id {
+    if let Some(request_id) = &request_id {
         ACTIVE_REQUESTS
             .lock()
             .map_err(|_| "Failed to lock feed request registry.".to_string())?
             .insert(request_id.clone(), abort_handle);
     }
-
-    let request_id_for_cleanup = request.request_id.clone();
-    let fetch_future = async move { execute_fetch(request).await };
-    let result = Abortable::new(fetch_future, abort_registration).await;
-
-    if let Some(request_id) = request_id_for_cleanup {
-        let _ = ACTIVE_REQUESTS
-            .lock()
-            .map(|mut requests| requests.remove(&request_id));
-    }
-
-    match result {
-        Ok(result) => result,
-        Err(_) => Err(feed_request_cancelled_error()),
-    }
+    let _request = ActiveRequest(request_id);
+    Abortable::new(future, abort_registration)
+        .await
+        .map_err(|_| feed_request_cancelled_error())?
 }
 
 async fn execute_fetch(
@@ -601,17 +622,13 @@ async fn execute_fetch(
 ) -> Result<FeedFetchWithCacheResponse, String> {
     let started_at = std::time::Instant::now();
     let limits = feed_body_limits();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|error| format!("Failed to create HTTP client: {error}"))?;
-
     let timeout = Duration::from_millis(
         request
             .timeout
-            .unwrap_or(FEED_FETCH_DEFAULT_TIMEOUT_MS),
+            .unwrap_or(FEED_FETCH_TIMEOUT_MS)
+            .min(FEED_FETCH_TIMEOUT_MS),
     );
-    let mut request_builder = client
+    let mut request_builder = shared_http_client()?
         .get(&request.url)
         .headers(chrome_like_headers())
         .timeout(timeout);
@@ -638,9 +655,8 @@ async fn execute_fetch(
         .and_then(|value| value.to_str().ok())
         .map(ToOwned::to_owned);
     let content_length_header = response.content_length();
-    let duration_ms = started_at.elapsed().as_millis() as u64;
-
     if status == StatusCode::NOT_MODIFIED {
+        let duration_ms = started_at.elapsed().as_millis() as u64;
         log_feed_fetch_attribution(
             &request.url,
             status.as_u16(),
@@ -652,6 +668,7 @@ async fn execute_fetch(
         );
         return Ok(FeedFetchWithCacheResponse {
             data: None,
+            effective_charset: None,
             etag,
             last_modified,
             not_modified: true,
@@ -666,22 +683,23 @@ async fn execute_fetch(
         return Err(feed_http_status_error(status));
     }
 
-    let (body, bytes_read) = match read_feed_body_with_limits(
+    let body = match read_body_with_limits(
         response,
         content_length_header,
         limits.hard_cap_bytes,
+        false,
     )
     .await
     {
         Ok(result) => result,
-        Err(FeedBodyReadError::Network(message)) => return Err(message),
+        Err(FeedBodyReadError::Network(error)) => return Err(feed_network_error(error)),
         Err(FeedBodyReadError::TooLarge { bytes_read, cap_reason }) => {
             log_feed_fetch_attribution(
                 &request.url,
                 status.as_u16(),
                 content_length_header,
                 bytes_read,
-                duration_ms,
+                started_at.elapsed().as_millis() as u64,
                 Some(cap_reason),
                 false,
             );
@@ -693,6 +711,8 @@ async fn execute_fetch(
         }
     };
 
+    let bytes_read = body.len() as u64;
+    let duration_ms = started_at.elapsed().as_millis() as u64;
     let exceeded_soft_warn = bytes_read > limits.soft_warn_bytes;
     log_feed_fetch_attribution(
         &request.url,
@@ -705,10 +725,11 @@ async fn execute_fetch(
     );
 
     let content_type = headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
-    let data = decode_body_text(body, content_type, BodyKind::Xml);
+    let (data, effective_charset) = decode_body_text(body, content_type, BodyKind::Xml);
 
     Ok(FeedFetchWithCacheResponse {
         data: Some(data),
+        effective_charset: Some(effective_charset),
         etag,
         last_modified,
         not_modified: false,
@@ -792,29 +813,11 @@ async fn fetch_data_url(
 ) -> Result<FeedFetchDataUrlResponse, String> {
     validate_http_url(&url)?;
 
-    let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    if let Some(request_id) = &request_id {
-        ACTIVE_REQUESTS
-            .lock()
-            .map_err(|_| "Failed to lock feed request registry.".to_string())?
-            .insert(request_id.clone(), abort_handle);
-    }
-
-    let request_id_for_cleanup = request_id.clone();
-    let fetch_future =
-        async move { execute_data_url_fetch(url, timeout, MAX_DATA_URL_BYTES).await };
-    let result = Abortable::new(fetch_future, abort_registration).await;
-
-    if let Some(request_id) = request_id_for_cleanup {
-        let _ = ACTIVE_REQUESTS
-            .lock()
-            .map(|mut requests| requests.remove(&request_id));
-    }
-
-    match result {
-        Ok(result) => result,
-        Err(_) => Err(feed_request_cancelled_error()),
-    }
+    with_abortable_request(
+        request_id,
+        execute_data_url_fetch(url, timeout, MAX_DATA_URL_BYTES),
+    )
+    .await
 }
 
 async fn fetch_pdf_data_url(
@@ -823,30 +826,11 @@ async fn fetch_pdf_data_url(
     timeout: Option<u64>,
 ) -> Result<FeedFetchDataUrlResponse, String> {
     validate_http_url(&url)?;
-
-    let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    if let Some(request_id) = &request_id {
-        ACTIVE_REQUESTS
-            .lock()
-            .map_err(|_| "Failed to lock feed request registry.".to_string())?
-            .insert(request_id.clone(), abort_handle);
-    }
-
-    let request_id_for_cleanup = request_id.clone();
-    let fetch_future =
-        async move { execute_data_url_fetch(url, timeout, MAX_PDF_INLINE_BYTES).await };
-    let result = Abortable::new(fetch_future, abort_registration).await;
-
-    if let Some(request_id) = request_id_for_cleanup {
-        let _ = ACTIVE_REQUESTS
-            .lock()
-            .map(|mut requests| requests.remove(&request_id));
-    }
-
-    match result {
-        Ok(result) => result,
-        Err(_) => Err(feed_request_cancelled_error()),
-    }
+    with_abortable_request(
+        request_id,
+        execute_data_url_fetch(url, timeout, MAX_PDF_INLINE_BYTES),
+    )
+    .await
 }
 
 async fn execute_data_url_fetch(
@@ -854,11 +838,7 @@ async fn execute_data_url_fetch(
     timeout: Option<u64>,
     max_bytes: u64,
 ) -> Result<FeedFetchDataUrlResponse, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|error| format!("Failed to create HTTP client: {error}"))?;
-    let response = client
+    let response = shared_http_client()?
         .get(&url)
         .headers(chrome_like_headers())
         .timeout(Duration::from_millis(timeout.unwrap_or(DEFAULT_TIMEOUT_MS)))
@@ -871,25 +851,17 @@ async fn execute_data_url_fetch(
         return Err(feed_http_status_error(status));
     }
 
-    if let Some(content_length) = response.content_length() {
-        if content_length > max_bytes {
-            return Err("HTTP response is too large for a data URL.".to_string());
-        }
-    }
-
     let mut content_type =
         content_type_from_headers(response.headers()).unwrap_or_else(|| mime_type_from_url(&url));
     if max_bytes > MAX_DATA_URL_BYTES && !content_type.contains("pdf") {
         content_type = "application/pdf".to_string();
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Failed to read HTTP response body: {error}"))?;
-
-    if bytes.len() as u64 > max_bytes {
-        return Err("HTTP response is too large for a data URL.".to_string());
-    }
+    let bytes = read_capped_body(
+        response,
+        max_bytes,
+        "HTTP response is too large for a data URL.",
+    )
+    .await?;
 
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -1080,15 +1052,11 @@ mod tests {
             .await
             .expect("request");
 
-        let (bytes, bytes_read) = read_feed_body_with_limits(
-            http_response,
-            Some(body.len() as u64),
-            1024,
-        )
-        .await
-        .expect("read body");
+        let bytes = read_body_with_limits(http_response, Some(body.len() as u64), 1024, false)
+            .await
+            .expect("read body");
 
-        assert_eq!(bytes_read, body.len() as u64);
+        assert_eq!(bytes.len(), body.len());
         assert_eq!(String::from_utf8(bytes).expect("utf8"), body);
     }
 
@@ -1107,11 +1075,11 @@ mod tests {
             .await
             .expect("request");
 
-        let (_, bytes_read) = read_feed_body_with_limits(http_response, None, 1024)
+        let bytes = read_body_with_limits(http_response, None, 1024, false)
             .await
             .expect("read body");
 
-        assert_eq!(bytes_read, body.len() as u64);
+        assert_eq!(bytes.len(), body.len());
     }
 
     #[tokio::test]
@@ -1129,7 +1097,7 @@ mod tests {
             .await
             .expect("request");
 
-        let error = read_feed_body_with_limits(http_response, Some(999_999), 1024)
+        let error = read_body_with_limits(http_response, Some(999_999), 1024, false)
             .await
             .expect_err("expected cap error");
 
@@ -1157,7 +1125,7 @@ mod tests {
             .await
             .expect("request");
 
-        let error = read_feed_body_with_limits(http_response, None, 32)
+        let error = read_body_with_limits(http_response, None, 32, false)
             .await
             .expect_err("expected cap error");
 
@@ -1168,6 +1136,134 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn rejects_an_oversized_body_without_waiting_for_the_stream_to_end() {
+        use tokio::io::AsyncWriteExt;
+
+        for (headers, body, reason) in [
+            (
+                "Content-Length: 2048",
+                "x".to_string(),
+                "content-length-header",
+            ),
+            (
+                "Transfer-Encoding: chunked",
+                format!("80\r\n{}\r\n", "x".repeat(128)),
+                "streaming-body",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket
+                    .write_all(format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n{body}").as_bytes())
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            });
+            let response = shared_http_client()
+                .unwrap()
+                .get(format!("http://{addr}/feed"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .unwrap();
+            let content_length = response.content_length();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_body_with_limits(response, content_length, 64, false),
+            )
+            .await
+            .expect("cap should reject without draining");
+            assert!(
+                matches!(result, Err(FeedBodyReadError::TooLarge { cap_reason, .. }) if cap_reason == reason)
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn feed_and_html_requests_reuse_a_keep_alive_connection() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                connections.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match socket.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if line == "\r\n" => {
+                                if socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("http://{addr}/feed");
+        let feed = fetch_with_cache(FeedFetchWithCacheRequest {
+            url: url.clone(),
+            request_id: None,
+            etag: None,
+            last_modified: None,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(feed.data.as_deref(), Some("ok"));
+        let html = fetch_html_safe(url, Some(5_000)).await.unwrap();
+        assert_eq!(html.html.as_deref(), Some("ok"));
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn header_and_body_share_the_deadline_and_body_timeout_is_structured() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            let _ = socket.write_all(b"cd").await;
+        });
+        let error = fetch_with_cache(FeedFetchWithCacheRequest {
+            url: format!("http://{addr}/slow"),
+            request_id: None,
+            etag: None,
+            last_modified: None,
+            timeout: Some(1_200),
+        })
+        .await
+        .expect_err("deadline must include the earlier header wait");
+        let error: errors::FeedCommandError =
+            serde_json::from_str(&error).expect("structured body error");
+        assert_eq!(error.code, "FEED_NETWORK_TIMEOUT");
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1322,7 +1418,7 @@ mod tests {
         let raw = format!(
             "<?xml version='1.0' encoding='GBK'?><rss version=\"2.0\"><channel><title>{title}</title></channel></rss>"
         );
-        let text = decode_body_text(
+        let (text, charset) = decode_body_text(
             encode(encoding_rs::GBK, &raw),
             Some("application/rss+xml"),
             BodyKind::Xml,
@@ -1330,6 +1426,7 @@ mod tests {
 
         assert!(text.contains(title));
         assert!(text.starts_with("<?xml version='1.0' encoding='UTF-8'?>"));
+        assert_eq!(charset, "GBK");
     }
 
     #[tokio::test]
@@ -1367,11 +1464,14 @@ mod tests {
         let raw = ja_rss("utf-8");
         assert_eq!(
             decode_body_text(raw.clone().into_bytes(), Some("application/rss+xml; charset=utf-8"), BodyKind::Xml),
-            raw
+            (raw.clone(), "UTF-8")
         );
         let mut with_bom = vec![0xEF, 0xBB, 0xBF];
         with_bom.extend_from_slice(raw.as_bytes());
-        assert_eq!(decode_body_text(with_bom, None, BodyKind::Xml), raw);
+        assert_eq!(
+            decode_body_text(with_bom, None, BodyKind::Xml),
+            (raw, "UTF-8")
+        );
     }
 
     #[test]
@@ -1381,8 +1481,10 @@ mod tests {
         for unit in raw.encode_utf16() {
             body.extend_from_slice(&unit.to_le_bytes());
         }
-        let text = decode_body_text(body, Some("text/xml; charset=iso-8859-1"), BodyKind::Xml);
+        let (text, charset) =
+            decode_body_text(body, Some("text/xml; charset=iso-8859-1"), BodyKind::Xml);
         assert_eq!(text, ja_rss("UTF-8"));
+        assert_eq!(charset, "UTF-16LE");
     }
 
     #[tokio::test]

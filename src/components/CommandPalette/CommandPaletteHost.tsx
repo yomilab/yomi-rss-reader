@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   useFeedCollectionActions,
   useFeedNavigation,
@@ -8,6 +8,7 @@ import { useTheme } from '@/contexts/ThemeContext';
 import { logger } from '@/services/logger';
 import {
   isOpenCommandPaletteShortcut,
+  isWindowCloseShortcut,
   keybindingService,
   SHORTCUT_LABELS,
 } from '@/services/shortcuts/shortcutService';
@@ -16,7 +17,6 @@ import { publishAppMenuCommand } from '@/services/ui/appMenuCommandBus';
 import { publishArticleViewCommand } from '@/services/ui/articleViewCommandBus';
 import { openManageFeedsWindow } from '@/services/ui/openManageFeedsWindow';
 import { openSettingsWindow } from '@/services/ui/openSettingsWindow';
-import { CommandPalette } from './CommandPalette';
 import { loadCommandPaletteCatalog, peekCommandPaletteCatalog } from './commandPaletteCatalog';
 import {
   buildCommandPaletteEntries,
@@ -27,6 +27,8 @@ import {
   type CommandPaletteCatalog,
   type CommandPaletteEntry,
 } from './commandPaletteModel';
+
+const CommandPalette = lazy(() => import('./CommandPalette').then(({ CommandPalette }) => ({ default: CommandPalette })));
 
 const isEditableTarget = (target: EventTarget | null): boolean => {
   if (!(target instanceof HTMLElement)) return false;
@@ -40,12 +42,13 @@ const THEME_ACTIONS: CommandPaletteActionSpec[] = [
   { id: 'theme-light', title: 'Theme: Light' },
   { id: 'theme-dark', title: 'Theme: Dark' },
 ];
+const EMPTY_CATALOG: CommandPaletteCatalog = { feeds: [], stations: [], smartViews: [] };
 
 /**
  * ⌘K / Ctrl+K quick switcher for the main window. Sources are picked through
  * the same navigation calls as a sidebar click; an open article closes first.
  */
-export const CommandPaletteHost: React.FC = () => {
+export const CommandPaletteHost: React.FC<{ articleViewReady?: boolean }> = ({ articleViewReady = true }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [catalog, setCatalog] = useState<CommandPaletteCatalog | null>(null);
   const [recentKeys, setRecentKeys] = useState<string[]>([]);
@@ -94,14 +97,25 @@ export const CommandPaletteHost: React.FC = () => {
     type: 'keydown',
     capture: true,
     priority: 1500,
-    isEnabled: () => !isOpenRef.current,
     handler: (event: KeyboardEvent) => {
+      // The panel handles navigation once it mounts. While it is loading,
+      // keep shortcuts behind it quiet and let the user close it.
+      if (isOpenRef.current) {
+        event.stopPropagation();
+        if (!event.isComposing && (
+          event.key === 'Escape' || isOpenCommandPaletteShortcut(event) || isWindowCloseShortcut(event)
+        )) {
+          event.preventDefault();
+          close();
+        }
+        return;
+      }
       if (!isOpenCommandPaletteShortcut(event) || isEditableTarget(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
       open();
     },
-  }), [open]);
+  }), [close, open]);
 
   // Unmount (window teardown) must not leave the ref claiming an open palette.
   useEffect(() => () => {
@@ -110,21 +124,20 @@ export const CommandPaletteHost: React.FC = () => {
 
   // The active hash outlives a close (row highlight), so the overlay phase decides.
   const articleOpen = articleViewOverlayPhase !== 'closed' && !isArticleClosing;
-  const actions = useMemo<CommandPaletteActionSpec[]>(() => [
-    { id: 'refresh', title: 'Refresh', shortcut: SHORTCUT_LABELS.REFRESH_FEED },
-    { id: 'add-feed', title: 'Add Feed', shortcut: SHORTCUT_LABELS.ADD_FEED },
-    { id: 'manage-feeds', title: 'Manage Feeds', shortcut: SHORTCUT_LABELS.OPEN_FEED_EDIT_VIEW },
-    { id: 'settings', title: 'Settings', shortcut: SHORTCUT_LABELS.OPEN_SETTINGS },
-    ...(articleOpen && selectedSmartView !== 'saved'
-      ? [{ id: 'toggle-reader-mode' as const, title: 'Toggle Reader Mode', shortcut: SHORTCUT_LABELS.TOGGLE_READER_MODE }]
-      : []),
-    ...THEME_ACTIONS.filter((action) => action.id !== `theme-${theme}`),
-  ], [articleOpen, selectedSmartView, theme]);
-
-  const entries = useMemo(
-    () => (catalog ? buildCommandPaletteEntries(catalog, actions) : buildCommandPaletteEntries({ feeds: [], stations: [], smartViews: [] }, actions)),
-    [actions, catalog],
-  );
+  const entries = useMemo(() => {
+    if (!isOpen) return null;
+    const actions: CommandPaletteActionSpec[] = [
+      { id: 'refresh', title: 'Refresh', shortcut: SHORTCUT_LABELS.REFRESH_FEED },
+      { id: 'add-feed', title: 'Add Feed', shortcut: SHORTCUT_LABELS.ADD_FEED },
+      { id: 'manage-feeds', title: 'Manage Feeds', shortcut: SHORTCUT_LABELS.OPEN_FEED_EDIT_VIEW },
+      { id: 'settings', title: 'Settings', shortcut: SHORTCUT_LABELS.OPEN_SETTINGS },
+      ...(articleOpen && articleViewReady && selectedSmartView !== 'saved'
+        ? [{ id: 'toggle-reader-mode' as const, title: 'Toggle Reader Mode', shortcut: SHORTCUT_LABELS.TOGGLE_READER_MODE }]
+        : []),
+      ...THEME_ACTIONS.filter((action) => action.id !== `theme-${theme}`),
+    ];
+    return buildCommandPaletteEntries(catalog ?? EMPTY_CATALOG, actions);
+  }, [articleOpen, articleViewReady, catalog, isOpen, selectedSmartView, theme]);
 
   const handlePick = useCallback((entry: CommandPaletteEntry) => {
     setRecentKeys((current) => {
@@ -191,14 +204,16 @@ export const CommandPaletteHost: React.FC = () => {
     }
   }, [articleOpen, close, refreshFeed, requestCloseArticle, selectFeed, selectSmartView, selectTag, setTheme]);
 
-  if (!isOpen) return null;
+  if (!entries) return null;
 
   return (
-    <CommandPalette
-      entries={entries}
-      recentKeys={recentKeys}
-      onPick={handlePick}
-      onClose={close}
-    />
+    <Suspense fallback={null}>
+      <CommandPalette
+        entries={entries}
+        recentKeys={recentKeys}
+        onPick={handlePick}
+        onClose={close}
+      />
+    </Suspense>
   );
 };

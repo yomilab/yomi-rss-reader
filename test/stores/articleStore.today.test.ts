@@ -4,9 +4,10 @@ const { queryMock } = vi.hoisted(() => ({
   queryMock: vi.fn(async () => ({ articles: [], total: 0, hasMore: false, cancelled: false })),
 }));
 
-vi.mock('@/lib/tauriClient', () => ({
-  tauriClient: { articles: { query: queryMock } },
-}));
+vi.mock('@/lib/tauriClient', async (importOriginal) => {
+  const { tauriClient } = await importOriginal<typeof import('@/lib/tauriClient')>();
+  return { tauriClient: { ...tauriClient, articles: { ...tauriClient.articles, query: queryMock } } };
+});
 
 import { query } from '@/stores/articleStore';
 

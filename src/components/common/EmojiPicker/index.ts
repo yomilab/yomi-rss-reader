@@ -1,2 +1,2 @@
 export { EmojiPicker } from './EmojiPicker';
-export { EmojiSubmenu } from './EmojiSubmenu';
+export { LazyEmojiSubmenu as EmojiSubmenu } from './LazyEmojiSubmenu';

@@ -1,6 +1,6 @@
 import React from 'react';
 import { APP_OFFICIAL_NAME } from '@/config/appIdentity';
-import SystemUpdateAltIcon from '@mui/icons-material/SystemUpdateAlt';
+import { SystemUpdateAlt as SystemUpdateAltIcon } from '@/components/common/Icons';
 import { useAppUpdatePrompt } from '@/hooks/useAppUpdatePrompt';
 import './UpdatePromptButton.css';
 

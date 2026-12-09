@@ -4,6 +4,7 @@ import { startWindowDrag } from '@/services/ui/windowDrag';
 import { useSystemAccentColor } from '@/hooks/useSystemAccentColor';
 import { isCloseOnEscapeShortcut, keybindingService } from '@/services/shortcuts/shortcutService';
 import { logger } from '@/services/logger';
+import type { UserSettings } from '@/services/settings';
 import { useMountEffect } from '@/hooks/useLifecycleEffects';
 import { AssistantSettings } from './AssistantSettings';
 import {
@@ -21,6 +22,7 @@ import { AppearancePane } from './panes/AppearancePane';
 import { ReadingPane } from './panes/ReadingPane';
 import { ShortcutsPane } from './panes/ShortcutsPane';
 import { ContactPane } from './panes/ContactPane';
+import './SecondaryWindowChrome.css';
 import './SettingsWindow.css';
 
 export type SettingsCategory = 'general' | 'appearance' | 'reading' | 'shortcuts' | 'assistant' | 'contact';
@@ -63,10 +65,10 @@ const handleWindowDragMouseDown = (event: React.MouseEvent<HTMLElement>) => {
   startWindowDrag();
 };
 
-export const SettingsWindow: React.FC = () => {
+export const SettingsWindow: React.FC<{ initialSettings?: UserSettings }> = ({ initialSettings }) => {
   useSystemAccentColor();
   const [activeCategory, setActiveCategory] = useState<SettingsCategory>('general');
-  const state = useSettingsWindowState();
+  const state = useSettingsWindowState(initialSettings);
 
   useMountEffect(() => {
     logger.info('SettingsWindow', 'Settings window mounted');

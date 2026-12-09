@@ -7,7 +7,7 @@ import { mergeUniqueArticlesByHash } from './mergeUniqueArticlesByHash';
  * - hidden and scrolled to the top → keep just the first page;
  * - hidden and scrolled down → keep the current length (newest win, the
  *   oldest tail drops) so the reading position mostly survives;
- * - visible → unchanged behavior (fresh rows merged ahead of loaded ones).
+ * - visible → keep the contiguous loaded tail after a verified top-page merge.
  */
 export interface BackgroundRefreshCapInput {
   hidden: boolean;
@@ -21,7 +21,33 @@ export function backgroundRefreshQueryCount(input: BackgroundRefreshCapInput): n
   if (input.hidden && input.atTop) {
     return input.pageSize;
   }
+  return Math.min(fullBackgroundRefreshQueryCount(input), input.pageSize * 2);
+}
+
+export function fullBackgroundRefreshQueryCount(input: BackgroundRefreshCapInput): number {
   return Math.max(input.pageSize, input.previousLength);
+}
+
+/** The shared rows must still form the same prefix before reusing the tail. */
+export function canMergeBackgroundRefreshPage(
+  fresh: Article[],
+  loaded: Article[],
+  loadedHashes: ReadonlySet<string>,
+  total: number,
+  previousTotal?: number,
+): boolean {
+  let overlap = 0;
+  for (const row of fresh) {
+    if (!loadedHashes.has(row.hash)) {
+      continue;
+    }
+    const previous = loaded[overlap];
+    if (previous?.hash !== row.hash || previous.listSortDate !== row.listSortDate) {
+      return false;
+    }
+    overlap += 1;
+  }
+  return overlap > 0 && (previousTotal === undefined || total === previousTotal + fresh.length - overlap);
 }
 
 export interface CappedBackgroundList {

@@ -3,6 +3,8 @@ import { feedsManager } from '@/services/feeds/feedsManager';
 import * as feedStore from '@/stores/feedStore';
 import * as articleStore from '@/stores/articleStore';
 import type { Feed } from '@/services/feeds/types';
+import { runNativeFeedRefresh } from '@/services/scheduler/nativeFeedRefresh';
+import { feedLibraryMutationBus } from '@/services/ui/feedLibraryMutationBus';
 
 vi.mock('@/stores/feedStore', () => ({
   getAll: vi.fn(),
@@ -14,7 +16,11 @@ vi.mock('@/stores/feedStore', () => ({
 
 vi.mock('@/stores/articleStore', () => ({
   updateFeedMeta: vi.fn(),
+  getArticleCount: vi.fn(),
+  getUnreadCount: vi.fn(),
 }));
+
+vi.mock('@/services/scheduler/nativeFeedRefresh', () => ({ runNativeFeedRefresh: vi.fn() }));
 
 vi.mock('@/services/favicons/faviconFetcher', () => ({
   faviconFetcher: { fetchFavicon: vi.fn() },
@@ -50,6 +56,31 @@ describe('feedsManager', () => {
       expect(feedStore.getAll).toHaveBeenCalledTimes(1);
       expect(feedStore.add).toHaveBeenCalledWith(expect.objectContaining({ sortOrder: 4 }));
     });
+  });
+
+  it('publishes the native refresh counts without writing refresh state again', async () => {
+    vi.mocked(runNativeFeedRefresh).mockResolvedValueOnce({
+      insertedArticles: 1,
+      insertedByFeedId: new Map([['f1', 1]]),
+      feedResults: [{ feedId: 'f1', status: 'changed', insertedCount: 1, articleCount: 4, unreadCount: 0 }],
+    });
+    expect(await feedsManager.refreshFeed('f1')).toEqual({ feedId: 'f1', notModified: false, insertedCount: 1 });
+    expect(feedLibraryMutationBus.getFeedsCountsUpdated()?.feeds).toEqual([
+      { id: 'f1', articleCount: 4, unreadCount: 0 },
+    ]);
+    expect(feedStore.update).not.toHaveBeenCalled();
+    expect(articleStore.getArticleCount).not.toHaveBeenCalled();
+    expect(articleStore.getUnreadCount).not.toHaveBeenCalled();
+  });
+
+  it('leaves native failure backoff to Rust', async () => {
+    vi.mocked(runNativeFeedRefresh).mockResolvedValueOnce({
+      insertedArticles: 0,
+      insertedByFeedId: new Map(),
+      feedResults: [{ feedId: 'f1', status: 'failed', error: 'network down' }],
+    });
+    await expect(feedsManager.refreshFeed('f1')).rejects.toThrow('network down');
+    expect(feedStore.update).not.toHaveBeenCalled();
   });
 
   describe('clearStoredFavicon', () => {

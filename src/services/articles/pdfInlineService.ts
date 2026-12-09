@@ -1,9 +1,11 @@
 import * as tauriClient from '@/lib/tauriClient/feeds';
+import { raceWithAbort } from '@/utils/raceWithAbort';
 
 const PDF_FETCH_TIMEOUT_MS = 60_000;
 
 export type PdfInlineLoadResult =
   | { bytes: Uint8Array }
+  | { aborted: true }
   | { error: string };
 
 export function dataUrlToBytes(dataUrl: string): Uint8Array {
@@ -29,12 +31,21 @@ function formatPdfLoadError(error: unknown): string {
   return 'Could not load PDF.';
 }
 
-export async function loadPdfBytes(url: string): Promise<PdfInlineLoadResult> {
+export async function loadPdfBytes(url: string, signal?: AbortSignal): Promise<PdfInlineLoadResult> {
+  if (signal?.aborted) return { aborted: true };
+  const requestId = `inline-pdf-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`;
+  const abort = () => {
+    void Promise.resolve().then(() => tauriClient.abortRequest({ requestId })).catch(() => {});
+  };
+  signal?.addEventListener('abort', abort, { once: true });
+
   try {
-    const response = await tauriClient.fetchPdfDataUrl({
+    const response = await raceWithAbort(tauriClient.fetchPdfDataUrl({
       url,
+      requestId,
       timeout: PDF_FETCH_TIMEOUT_MS,
-    });
+    }), signal);
+    if (signal?.aborted) return { aborted: true };
     if (!response.dataUrl) {
       return { error: 'Could not load PDF.' };
     }
@@ -44,6 +55,9 @@ export async function loadPdfBytes(url: string): Promise<PdfInlineLoadResult> {
     }
     return { bytes };
   } catch (error) {
+    if (signal?.aborted) return { aborted: true };
     return { error: formatPdfLoadError(error) };
+  } finally {
+    signal?.removeEventListener('abort', abort);
   }
 }

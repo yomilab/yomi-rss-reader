@@ -12,7 +12,11 @@ pub use state::{diagnostics_log_get_path, diagnostics_log_write_entry, Diagnosti
 
 use std::sync::Arc;
 
-pub fn start_background_monitoring(state: Arc<DiagnosticsState>) {
-    freeze_watchdog::start(Arc::clone(&state));
-    resource_monitor::start(Arc::clone(&state));
+pub fn start_background_monitoring(app: &tauri::AppHandle, state: Arc<DiagnosticsState>) {
+    freeze_watchdog::start(app.clone(), Arc::clone(&state));
+    resource_monitor::start(state);
+}
+
+fn diagnostics_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
 }

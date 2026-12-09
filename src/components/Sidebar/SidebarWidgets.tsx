@@ -1,6 +1,5 @@
 import React from 'react';
-import RefreshIcon from '@mui/icons-material/Refresh';
-import AddIcon from '@mui/icons-material/Add';
+import { Refresh as RefreshIcon, Add as AddIcon } from '@/components/common/Icons';
 import { useFeedCollectionActions, useFeedNavigation } from '@/contexts/FeedContext';
 import { TOOLTIPS } from '@/config/tooltips';
 import { useFeedRefreshActivity } from '@/hooks/useFeedRefreshActivity';
@@ -13,18 +12,23 @@ interface SidebarWidgetsProps {
   onAddFeed: () => void;
 }
 
-export const SidebarWidgets: React.FC<SidebarWidgetsProps> = ({ onAddFeed }) => {
+function SidebarRefreshIcon() {
+  const activity = useFeedRefreshActivity();
+  const spinning = activity.isAnyFeedRefreshing || isInteractiveStationRefreshInProgress(activity);
+  return (
+    <span className={`icon ${spinning ? 'is-spinning' : ''}`}>
+      <RefreshIcon sx={{ fontSize: 'var(--widget-button-icon-size)' }} />
+    </span>
+  );
+}
+
+export const SidebarWidgets = React.memo(function SidebarWidgets({ onAddFeed }: SidebarWidgetsProps) {
   const { refreshFeed } = useFeedCollectionActions();
   const {
     selectedFeedId,
     selectedTag,
     selectedSmartView,
   } = useFeedNavigation();
-  const refreshActivity = useFeedRefreshActivity();
-  const { isAnyFeedRefreshing } = refreshActivity;
-  const stationRefreshInProgress = isInteractiveStationRefreshInProgress(refreshActivity);
-  const showRefreshSpin = isAnyFeedRefreshing || stationRefreshInProgress;
-
   const handleRefresh = async () => {
     if (selectedFeedId || selectedTag || selectedSmartView) {
       await refreshFeed();
@@ -45,9 +49,7 @@ export const SidebarWidgets: React.FC<SidebarWidgetsProps> = ({ onAddFeed }) => 
         disabled={!hasRefreshableSelection}
         data-widget="refresh"
       >
-        <span className={`icon ${showRefreshSpin ? 'is-spinning' : ''}`}>
-          <RefreshIcon sx={{ fontSize: 'var(--widget-button-icon-size)' }} />
-        </span>
+        <SidebarRefreshIcon />
       </button>
       <button
         className="button is-text is-small has-no-drag"
@@ -63,4 +65,4 @@ export const SidebarWidgets: React.FC<SidebarWidgetsProps> = ({ onAddFeed }) => 
       <UpdatePromptButton />
     </div>
   );
-};
+});

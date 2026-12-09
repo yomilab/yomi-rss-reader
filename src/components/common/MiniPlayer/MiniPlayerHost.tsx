@@ -1,22 +1,10 @@
-import React, { useCallback } from 'react';
+import React from 'react';
 
-import { useFeedCollectionArticles, useFeedOverlay } from '@/contexts/FeedContext';
+import { useFeedOverlayActions } from '@/contexts/FeedContext';
 import { MiniPlayer } from './MiniPlayer';
 
 /** Connects the mini player to the article deck in the main window. */
-export const MiniPlayerHost: React.FC = () => {
-  const { articles } = useFeedCollectionArticles();
-  const { selectArticle } = useFeedOverlay();
-
-  const canOpenArticle = useCallback(
-    (hash: string) => articles.some((article) => article.hash === hash),
-    [articles],
-  );
-
-  return (
-    <MiniPlayer
-      onOpenArticle={selectArticle}
-      canOpenArticle={canOpenArticle}
-    />
-  );
-};
+export const MiniPlayerHost = React.memo(function MiniPlayerHost() {
+  const { selectArticle } = useFeedOverlayActions();
+  return <MiniPlayer onOpenArticle={selectArticle} />;
+});

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { EmojiSubmenu } from '@/components/common/EmojiPicker/EmojiSubmenu';
+import { LazyEmojiSubmenu } from '@/components/common/EmojiPicker/LazyEmojiSubmenu';
 import {
   DragHandleGlyph,
   FeedsGlyph,
@@ -475,7 +475,7 @@ export const StationsPane: React.FC<StationsPaneProps> = ({ library, revealStati
       </div>
       <div className="mf-list-scroll">{renderList()}</div>
 
-      <EmojiSubmenu
+      <LazyEmojiSubmenu
         isOpen={!!emojiFor}
         anchorEl={emojiFor?.anchor ?? null}
         position="right"

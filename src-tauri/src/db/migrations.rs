@@ -1,6 +1,8 @@
 use rusqlite::{params, Connection};
 
-use super::schema::{CREATE_INDEXES, CREATE_SEARCH_INDEXES, CREATE_TABLES, SCHEMA_VERSION};
+use super::schema::{
+    CREATE_INDEXES, CREATE_KEYSET_INDEXES, CREATE_SEARCH_INDEXES, CREATE_TABLES, SCHEMA_VERSION,
+};
 use super::search::{register_search_functions, start_body_search_migration};
 
 type MigrationFn = fn(&Connection) -> Result<(), String>;
@@ -80,11 +82,13 @@ fn create_migration_ledger(connection: &Connection) -> Result<(), String> {
 
 fn ensure_schema_shape(connection: &Connection) -> Result<(), String> {
     ensure_additive_feed_columns(connection)?;
+    ensure_last_body_hash_column(connection)?;
     ensure_additive_tag_columns(connection)?;
     ensure_feed_tags_sort_order_column(connection)?;
     ensure_article_feed_items(connection)?;
     ensure_saved_article_metadata_column(connection)?;
     ensure_query_indexes(connection)?;
+    ensure_keyset_indexes(connection)?;
     // No-op while a v19 body backfill is pending: the v18 table and its
     // triggers keep these names until the staging index is swapped in.
     connection
@@ -247,6 +251,16 @@ fn migration_19(connection: &Connection) -> Result<(), String> {
     start_body_search_migration(connection)
 }
 
+fn ensure_last_body_hash_column(connection: &Connection) -> Result<(), String> {
+    ensure_add_column(connection, "feeds", "last_body_hash", "TEXT")
+}
+
+fn ensure_keyset_indexes(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(CREATE_KEYSET_INDEXES)
+        .map_err(|error| format!("Failed to ensure pagination indexes: {error}"))
+}
+
 static MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         version: 1,
@@ -323,6 +337,14 @@ static MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         version: 19,
         up: migration_19,
+    },
+    MigrationStep {
+        version: 20,
+        up: ensure_last_body_hash_column,
+    },
+    MigrationStep {
+        version: 21,
+        up: ensure_keyset_indexes,
     },
 ];
 
@@ -710,9 +732,161 @@ mod tests {
             .expect("feed favicon refresh column exists"));
         assert!(has_column(&connection, "feeds", "sort_order").expect("feed sort column exists"));
         assert!(
+            has_column(&connection, "feeds", "last_body_hash").expect("body hash column exists")
+        );
+        assert_eq!(SCHEMA_VERSION, 21);
+        assert!(
             index_exists(&connection, "idx_articles_unsaved_hash").expect("query index exists"),
             "idx_articles_unsaved_hash should exist after migrations"
         );
+    }
+
+    #[test]
+    fn migration_20_adds_and_repairs_feed_body_hash_column() {
+        let mut connection = Connection::open_in_memory().expect("open database");
+        run_migrations(&mut connection).expect("create schema");
+        connection
+            .execute_batch(
+                "ALTER TABLE feeds DROP COLUMN last_body_hash;
+             DELETE FROM _migrations WHERE version >= 20;
+             INSERT INTO feeds (id, title, url, created_at, etag)
+             VALUES ('feed', 'Feed', 'https://example.com/rss', '2026-01-01', 'old-etag');",
+            )
+            .expect("seed v19 library");
+        assert_eq!(read_current_migration_version(&connection).unwrap(), 19);
+
+        run_migrations(&mut connection).expect("upgrade v19 library");
+        assert_eq!(
+            read_current_migration_version(&connection).unwrap(),
+            SCHEMA_VERSION
+        );
+        assert!(connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM _migrations WHERE version = 20)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+        let (etag, hash): (String, Option<String>) = connection
+            .query_row(
+                "SELECT etag, last_body_hash FROM feeds WHERE id = 'feed'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read migrated feed");
+        assert_eq!((etag.as_str(), hash), ("old-etag", None));
+
+        connection
+            .execute_batch("ALTER TABLE feeds DROP COLUMN last_body_hash;")
+            .expect("simulate a missing column on a stamped library");
+        run_migrations(&mut connection).expect("repair current schema");
+        assert!(has_column(&connection, "feeds", "last_body_hash").unwrap());
+    }
+
+    #[test]
+    fn migration_21_adds_and_repairs_composite_keyset_indexes() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        run_migrations(&mut connection).unwrap();
+        let indexes = [
+            "idx_articles_effective_date_hash",
+            "idx_articles_unread_date_hash",
+            "idx_saved_articles_date_id",
+        ];
+        for index in indexes {
+            connection
+                .execute_batch(&format!("DROP INDEX {index}"))
+                .unwrap();
+        }
+        connection
+            .execute("DELETE FROM _migrations WHERE version = 21", [])
+            .unwrap();
+        assert_eq!(read_current_migration_version(&connection).unwrap(), 20);
+
+        run_migrations(&mut connection).unwrap();
+        assert_eq!(read_current_migration_version(&connection).unwrap(), 21);
+        for index in indexes {
+            assert!(index_exists(&connection, index).unwrap(), "{index}");
+        }
+
+        connection
+            .execute_batch("DROP INDEX idx_saved_articles_date_id")
+            .unwrap();
+        run_migrations(&mut connection).unwrap();
+        assert!(index_exists(&connection, "idx_saved_articles_date_id").unwrap());
+    }
+
+    #[test]
+    fn data_repair_v3_clears_only_matching_article_favicons_across_batches() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        run_migrations(&mut connection).unwrap();
+        connection.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA user_version = 2;
+             INSERT INTO feeds (id, title, url, created_at, favicon)
+             VALUES ('feed', 'Feed', 'https://example.com/rss', '2026-01-01', 'data:Icon');
+             INSERT INTO articles (hash, feed_id, fetched_date, feed_favicon) VALUES
+                ('match-first', 'feed', '2026-01-02', 'data:Icon'),
+                ('different', 'feed', '2026-01-02', 'data:icon'),
+                ('orphan', 'missing', '2026-01-02', 'data:Icon');
+             WITH RECURSIVE padding(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM padding WHERE n < 1000)
+             INSERT INTO articles (hash, feed_id, fetched_date)
+             SELECT 'padding-' || n, 'feed', '2026-01-02' FROM padding;
+             INSERT INTO articles (hash, feed_id, fetched_date, feed_favicon)
+             VALUES ('match-last', 'feed', '2026-01-02', 'data:Icon');
+             CREATE TRIGGER block_repair BEFORE UPDATE OF feed_favicon ON articles
+             WHEN old.hash = 'match-last' BEGIN SELECT RAISE(ABORT, 'retry later'); END;",
+        ).expect("seed legacy favicon rows");
+
+        let db = crate::db::DbState::for_tests(connection);
+        let favicon = |connection: &Connection, hash| -> Option<String> {
+            connection
+                .query_row(
+                    "SELECT feed_favicon FROM articles WHERE hash = ?1",
+                    [hash],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(crate::db::run_data_repairs(&db)
+            .unwrap_err()
+            .contains("retry later"));
+        db.with_writer(|connection| {
+            assert_eq!(favicon(connection, "match-first"), None);
+            assert_eq!(
+                favicon(connection, "match-last").as_deref(),
+                Some("data:Icon")
+            );
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+            connection
+                .execute_batch("DROP TRIGGER block_repair;")
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        crate::db::run_data_repairs(&db).expect("resume after a partially applied repair");
+        db.with_writer(|connection| {
+            assert_eq!(favicon(connection, "match-first"), None);
+            assert_eq!(favicon(connection, "match-last"), None);
+            assert_eq!(
+                favicon(connection, "different").as_deref(),
+                Some("data:icon")
+            );
+            assert_eq!(favicon(connection, "orphan").as_deref(), Some("data:Icon"));
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                3
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

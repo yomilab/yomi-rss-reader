@@ -21,6 +21,7 @@ interface E2eHarnessConfigResponse {
 }
 
 let cachedConfig: KijiE2eConfig | null | undefined;
+let configRequest: Promise<KijiE2eConfig | null> | undefined;
 
 function normalizeConfig(config: E2eHarnessConfigResponse): KijiE2eConfig {
   return {
@@ -75,50 +76,38 @@ export function getE2eConfig(): KijiE2eConfig | null {
 }
 
 export async function resolveE2eConfig(): Promise<KijiE2eConfig | null> {
+  if (cachedConfig !== undefined) {
+    return cachedConfig;
+  }
   const fromWindow = getE2eConfig();
   if (fromWindow) {
     cachedConfig = fromWindow;
+    (globalThis as Record<string, unknown>).__KIJI_E2E__ = fromWindow;
     return fromWindow;
   }
 
-  const fromBackend = await readE2eConfigFromBackend();
-  if (fromBackend) {
-    cachedConfig = fromBackend;
-    (globalThis as Record<string, unknown>).__KIJI_E2E__ = fromBackend;
-  }
-  return fromBackend;
+  configRequest ??= readE2eConfigFromBackend().then((fromBackend) => {
+    cachedConfig = getE2eConfig() ?? fromBackend;
+    if (cachedConfig) {
+      (globalThis as Record<string, unknown>).__KIJI_E2E__ = cachedConfig;
+    }
+    return cachedConfig;
+  });
+  return configRequest;
 }
 
-export async function waitForE2eConfig(timeoutMs = 30_000): Promise<KijiE2eConfig | null> {
-  const immediate = await resolveE2eConfig();
-  if (!immediate) {
-    cachedConfig = null;
-    return null;
-  }
-
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const resolved = getE2eConfig() ?? immediate;
-    cachedConfig = resolved;
-    (globalThis as Record<string, unknown>).__KIJI_E2E__ = resolved;
-    if (getE2eConfig()?.dir) {
-      return resolved;
-    }
-    await new Promise<void>((resolve) => {
-      window.setTimeout(resolve, 100);
-    });
-  }
-
-  cachedConfig = immediate;
-  (globalThis as Record<string, unknown>).__KIJI_E2E__ = immediate;
-  return immediate;
+export function waitForE2eConfig(_timeoutMs = 30_000): Promise<KijiE2eConfig | null> {
+  return resolveE2eConfig();
 }
 
 export async function writeE2eEvent(
   name: string,
   payload: Record<string, unknown> = {},
 ): Promise<void> {
-  const config = cachedConfig ?? getE2eConfig() ?? await readE2eConfigFromBackend();
+  if (cachedConfig === null) {
+    return;
+  }
+  const config = cachedConfig ?? await resolveE2eConfig();
   if (!config) {
     return;
   }

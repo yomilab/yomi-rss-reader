@@ -99,6 +99,7 @@ describe('article list skeleton fill', () => {
     const scroller = container.querySelector('[data-section="article-list-items"]');
     expect(scroller).toHaveClass('article-list-items--skeleton');
     expect(container.querySelector('.article-list-skeleton-group')).toBeInTheDocument();
+    expect(scroller?.querySelectorAll('.skeleton-shimmer')).toHaveLength(1);
     expect(container.querySelectorAll('.skeleton-item')).toHaveLength(ARTICLE_LIST_SKELETON_ROW_COUNT);
     expect(ARTICLE_LIST_SKELETON_ROW_COUNT).toBe(32);
   });
@@ -203,11 +204,14 @@ describe('article list skeleton fill', () => {
   it('clips the list skeleton to the items pane instead of 100vh', () => {
     const css = readFileSync(join(process.cwd(), 'src/components/MainArea/ArticleList.css'), 'utf8');
     const groupBlock = css.match(/\.article-list-skeleton-group \{[\s\S]*?\n\}/);
+    const baseCss = readFileSync(join(process.cwd(), 'src/styles/base.css'), 'utf8');
 
     expect(groupBlock?.[0]).toMatch(/inset:\s*0;/);
     expect(groupBlock?.[0]).toMatch(/max-height:\s*100%;/);
     expect(css).not.toMatch(/\.article-list-skeleton-group[\s\S]{0,400}100vh/);
     expect(css).not.toMatch(/\.article-list-skeleton-group[\s\S]{0,600}black 60%/);
+    expect(css).not.toMatch(/\.skeleton-placeholder::after/);
+    expect(baseCss).toMatch(/\.skeleton-shimmer::after\s*\{[^}]*animation:\s*skeleton-shimmer-sweep/);
   });
 
   it('defines skeleton and shimmer tokens on .article-list so the header skeleton inherits them', () => {

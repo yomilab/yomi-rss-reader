@@ -20,8 +20,7 @@ A configurable icon button component with animated state transitions, built with
 
 ```tsx
 import { StatefulButtonGroup, type ButtonState } from '@/components/common/StatefulButtonGroup';
-import Icon1 from '@mui/icons-material/Icon1';
-import Icon2 from '@mui/icons-material/Icon2';
+import { ArchiveOutlined as Icon1, Archive as Icon2 } from '@/components/common/Icons';
 
 const MyComponent = () => {
   const [isEnabled, setIsEnabled] = useState(false);

@@ -29,7 +29,7 @@ import { LibraryPane } from './LibraryPane';
 import { needsAttention, pluralize, type ManageFeedsTab } from './manageFeedsModel';
 import { StationsPane } from './StationsPane';
 import { useManageFeedsLibrary } from './useManageFeedsLibrary';
-import '@/components/SettingsWindow/SettingsWindow.css';
+import '@/components/SettingsWindow/SecondaryWindowChrome.css';
 import './ManageFeedsWindow.css';
 
 export const MANAGE_FEEDS_WINDOW_OPEN_EVENT = 'manage-feeds-window:open';
@@ -83,9 +83,12 @@ export const ManageFeedsWindow: React.FC = () => {
 
   useEffect(() => {
     let active = true;
+    let pendingRead = Promise.resolve();
     const takeTarget = () => {
-      void window.kijiAPI?.takeManageFeedsTarget?.()
-        .then((next) => {
+      pendingRead = pendingRead
+        .then(async () => {
+          if (!active) return;
+          const next = await window.kijiAPI?.takeManageFeedsTarget?.();
           if (!active || !next) return;
           setActiveTab(TAB_FOR_TARGET[next.kind] ?? 'feeds');
           setTarget(next);
@@ -95,8 +98,9 @@ export const ManageFeedsWindow: React.FC = () => {
         });
     };
     logger.info('ManageFeeds', 'Manage feeds window mounted');
-    takeTarget();
-    const unsubscribe = createDeferredUnsubscribe(listen(MANAGE_FEEDS_WINDOW_OPEN_EVENT, takeTarget));
+    const subscription = listen(MANAGE_FEEDS_WINDOW_OPEN_EVENT, takeTarget);
+    const unsubscribe = createDeferredUnsubscribe(subscription);
+    void subscription.then(takeTarget, takeTarget);
     return () => {
       active = false;
       unsubscribe();

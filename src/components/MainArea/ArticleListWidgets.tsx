@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import MoreVertIcon from '@mui/icons-material/MoreVert';
-import SearchIcon from '@mui/icons-material/Search';
+import { MoreVert as MoreVertIcon, Search as SearchIcon } from '@/components/common/Icons';
 import { useFeedUI } from '@/contexts/FeedContext';
 import { TOOLTIPS } from '@/config/tooltips';
 import { SHORTCUT_LABELS, withShortcutHint } from '@/services/shortcuts/shortcutService';

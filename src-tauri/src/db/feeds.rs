@@ -9,7 +9,7 @@ use super::{
     },
     models::{
         bool_to_i64, i64_to_bool, to_json_string, to_optional_json_string, FeedRecord,
-        SidebarFeedRecord, TagRecord,
+        ListFeedMetadata, SidebarFeedRecord, TagRecord,
     },
     DbState,
 };
@@ -393,22 +393,58 @@ pub fn list_scheduler_feed_entries(
         .map_err(|error| format!("Failed to read scheduler feed row: {error}"))
 }
 
-/// Load full feed rows only for the requested IDs (empty input → empty map).
-pub fn get_feeds_by_ids(
+/// Feed state needed by a refresh. Keep image and favicon data out of the window.
+#[derive(Debug, Clone)]
+pub(crate) struct FeedForExecution {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub etag: Option<String>,
+    pub last_modified_header: Option<String>,
+    pub last_body_hash: Option<String>,
+    pub last_fetched: Option<String>,
+    pub consecutive_failures: i64,
+    pub update_frequency_score: f64,
+    pub last_failed_fetch_at: Option<String>,
+    pub article_count: i64,
+    pub unread_count: i64,
+}
+
+pub(crate) fn get_feeds_for_execution_by_ids(
     connection: &Connection,
     ids: &[String],
-) -> Result<HashMap<String, FeedRecord>, String> {
+) -> Result<HashMap<String, FeedForExecution>, String> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
 
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-    let sql = format!("SELECT * FROM feeds WHERE id IN ({placeholders})");
+    let sql = format!(
+        "SELECT id, title, url, etag, last_modified_header, last_body_hash, last_fetched,
+                consecutive_failures, update_frequency_score, last_failed_fetch_at,
+                article_count, unread_count
+         FROM feeds WHERE id IN ({placeholders})"
+    );
     let mut statement = connection
-        .prepare(&sql)
-        .map_err(|error| format!("Failed to prepare feeds-by-ids query: {error}"))?;
+        .prepare_cached(&sql)
+        .map_err(|error| format!("Failed to prepare feed execution query: {error}"))?;
     let rows = statement
-        .query_map(params_from_iter(ids.iter()), FeedRecord::from_row)
+        .query_map(params_from_iter(ids.iter()), |row| {
+            Ok(FeedForExecution {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                etag: row.get(3)?,
+                last_modified_header: row.get(4)?,
+                last_body_hash: row.get(5)?,
+                last_fetched: row.get(6)?,
+                consecutive_failures: row.get::<_, Option<i64>>(7)?.unwrap_or_default(),
+                update_frequency_score: row.get::<_, Option<f64>>(8)?.unwrap_or_default(),
+                last_failed_fetch_at: row.get(9)?,
+                article_count: row.get::<_, Option<i64>>(10)?.unwrap_or_default(),
+                unread_count: row.get::<_, Option<i64>>(11)?.unwrap_or_default(),
+            })
+        })
         .map_err(|error| format!("Failed to query feeds by ids: {error}"))?;
 
     let mut feeds = HashMap::with_capacity(ids.len());
@@ -430,7 +466,7 @@ pub fn list_feeds_sidebar(connection: &Connection) -> Result<Vec<SidebarFeedReco
               favicon_has_transparency, favicon_bg_light, favicon_bg_dark,
               favicon_fetch_failed, last_favicon_refresh, emoji,
               sort_order, update_frequency_score, consecutive_failures,
-              CASE WHEN favicon IS NOT NULL AND length(favicon) > 0 THEN 1 ELSE 0 END AS favicon_stored
+              COALESCE(octet_length(favicon) > 0, 0) AS favicon_stored
             FROM feeds
             ORDER BY sort_order ASC, title COLLATE NOCASE
             "#,
@@ -451,6 +487,43 @@ pub fn list_library_sidebar_snapshot(
         feeds: list_feeds_sidebar(connection)?,
         stations: super::tags::list_tags_with_feed_ids(connection)?,
     })
+}
+
+pub(super) fn get_list_feed_metadata<'a>(
+    connection: &Connection,
+    ids: impl Iterator<Item = &'a str>,
+    omit_favicons: bool,
+) -> Result<HashMap<String, ListFeedMetadata>, String> {
+    let ids: Vec<_> = ids.collect::<HashSet<_>>().into_iter().collect();
+    let mut metadata = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(FAVICON_QUERY_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id, title, url, emoji, CASE WHEN NOT ? THEN favicon END AS favicon, \
+             COALESCE(octet_length(favicon) > 0, 0) AS favicon_stored, favicon_dominant_color, \
+             favicon_has_transparency, favicon_bg_light, favicon_bg_dark, image \
+             FROM feeds WHERE id IN ({placeholders})"
+        );
+        let mut statement = connection
+            .prepare_cached(&sql)
+            .map_err(|error| format!("Failed to prepare list feed metadata: {error}"))?;
+        let bindings = std::iter::once(&omit_favicons as &dyn ToSql)
+            .chain(chunk.iter().map(|id| id as &dyn ToSql));
+        let rows = statement
+            .query_map(params_from_iter(bindings), |row| {
+                Ok((
+                    row.get::<_, String>("id")?,
+                    ListFeedMetadata::from_row(row)?,
+                ))
+            })
+            .map_err(|error| format!("Failed to query list feed metadata: {error}"))?;
+        for row in rows {
+            let (id, feed) =
+                row.map_err(|error| format!("Failed to read list feed metadata: {error}"))?;
+            metadata.insert(id, feed);
+        }
+    }
+    Ok(metadata)
 }
 
 /// Favicon columns for the requested IDs; rows without a stored favicon are omitted.
@@ -587,6 +660,20 @@ pub fn update_feed(connection: &Connection, id: &str, updates: FeedUpdate) -> Re
         push_value!("title", value);
     }
     if let Some(value) = updates.url {
+        sets.push("last_body_hash = CASE WHEN url = ? THEN last_body_hash END".to_string());
+        values.push(Box::new(value.clone()));
+        // Validators belong to the previous URL unless the caller supplies new ones.
+        if updates.etag.is_none() {
+            sets.push("etag = CASE WHEN url = ? THEN etag END".to_string());
+            values.push(Box::new(value.clone()));
+        }
+        if updates.last_modified_header.is_none() {
+            sets.push(
+                "last_modified_header = CASE WHEN url = ? THEN last_modified_header END"
+                    .to_string(),
+            );
+            values.push(Box::new(value.clone()));
+        }
         push_value!("url", value);
     }
     if let Some(value) = updates.created_at {

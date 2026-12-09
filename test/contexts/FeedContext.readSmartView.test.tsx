@@ -84,7 +84,6 @@ vi.mock('@/services/articles/articleConverter', () => ({
 vi.mock('@/services/saved/savedArticlesService', () => ({
   savedArticlesService: {
     querySavedViewArticles: vi.fn(),
-    enrichSavedViewArticlesMeta: vi.fn(),
   },
 }));
 
@@ -187,9 +186,6 @@ describe('FeedContext Read smart view', () => {
     (feedsFetcher.fetchFeedNetworkWithCache as vi.Mock).mockReset().mockResolvedValue(feedNetworkDataResult());
     (convertFeedItemsToArticles as vi.Mock).mockReset().mockResolvedValue([]);
     (savedArticlesService.querySavedViewArticles as vi.Mock).mockReset().mockResolvedValue({ articles: [], total: 0 });
-    (savedArticlesService.enrichSavedViewArticlesMeta as vi.Mock).mockReset().mockImplementation(
-      (articles: Article[]) => Promise.resolve(articles),
-    );
     (tagsManager.getFeedsByTag as vi.Mock).mockReset().mockResolvedValue([]);
 
     container = document.createElement('div');

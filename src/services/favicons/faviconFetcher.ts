@@ -1,5 +1,4 @@
 import { tauriClient } from '../../lib/tauriClient';
-import { discoverFaviconDataUrl } from './faviconDiscovery';
 
 export class FaviconFetcher {
   private cache = new Map<string, string | null>();
@@ -29,6 +28,7 @@ export class FaviconFetcher {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
+      const { discoverFaviconDataUrl } = await import('./faviconDiscovery');
       const favicon = await discoverFaviconDataUrl(feedUrl, {
         fetchImageDataUrl: async (url, signal) => this.fetchImage(url, signal),
         fetchText: async (url, signal) => this.fetchText(url, signal),

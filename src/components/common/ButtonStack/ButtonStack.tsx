@@ -1,12 +1,11 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import MoreVertIcon from '@mui/icons-material/MoreVert';
-import type { SvgIconComponent } from '@mui/icons-material';
+import { MoreVert as MoreVertIcon, type IconComponent } from '@/components/common/Icons';
 import './ButtonStack.css';
 
 export interface ButtonConfig {
   id: string;
-  icon: SvgIconComponent;
+  icon: IconComponent;
   label: string;
   onClick: (e: React.MouseEvent) => void;
   disabled?: boolean;
@@ -17,7 +16,7 @@ export interface ButtonStackProps {
   direction?: 'right' | 'left' | 'up' | 'down';
   spacing?: number;
   buttonSize?: number;
-  coverIcon?: SvgIconComponent;
+  coverIcon?: IconComponent;
   coverLabel?: string;
   onCoverClick?: (e: React.MouseEvent) => void;
   layoutMode?: 'overlay' | 'push';

@@ -1,8 +1,6 @@
 /* Classic UI theme variant — restores the original solid (pre-glass) surfaces.
    Loaded last so these overrides win over the Modern (default) glass rules.
-   Everything here is visual-only; Classic also re-applies the original
-   compositing hints and removes every backdrop-filter added by Modern, so
-   its rendering cost matches the original theme. */
+   Classic uses solid surfaces across platforms. */
 
 html[data-ui-theme="classic"] {
   --theme-article-bg: #FAF9F7;
@@ -29,7 +27,9 @@ html[data-ui-theme="classic"][data-theme="dark"][data-os="other"] {
 }
 
 html[data-ui-theme="classic"] .article-list,
-html[data-ui-theme="classic"] .article-list-title-section {
+html[data-ui-theme="classic"] .article-list-title-section,
+html[data-ui-theme="classic"] .sidebar,
+html[data-ui-theme="classic"] .article-view:not(.article-view-embedded) {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -37,14 +37,7 @@ html[data-ui-theme="classic"] .article-list-title-section {
 html[data-ui-theme="classic"] .article-view-embedded {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  will-change: transform, opacity;
-  backface-visibility: hidden;
-  transform: translateZ(0);
   contain: layout paint style;
-}
-
-html[data-ui-theme="classic"] .app-layer {
-  will-change: transform, opacity;
 }
 
 html[data-ui-theme="classic"] .emoji-submenu,

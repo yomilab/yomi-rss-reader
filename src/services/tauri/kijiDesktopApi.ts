@@ -22,7 +22,6 @@ import type {
   HelperTaskResultEvent,
 } from '@/services/tasks/helperTaskContracts';
 import { articleToRecord, recordToArticle } from '@/stores/articleStore';
-import { extractArticleContentFromHtml } from '@/services/articles/articleExtractionService';
 import { isContentParser } from '@/services/settings/types';
 import type { KijiDesktopAPI } from '@/types/kijiDesktopApi';
 import type { AppMenuCommand } from '@/types/appMenu';
@@ -217,8 +216,8 @@ function installKijiDesktopApi(): void {
     async getLogsPath() {
       return tauriClient.diagnostics.logGetPath();
     },
-    async perfSnapshot() {
-      return tauriClient.diagnostics.performanceSnapshot();
+    async perfSnapshot(request) {
+      return tauriClient.diagnostics.performanceSnapshot(request);
     },
     async exportDiagnostics() {
       const result = await tauriClient.diagnostics.exportBundle();
@@ -336,6 +335,7 @@ function installKijiDesktopApi(): void {
           };
         }
 
+        const { extractArticleContentFromHtml } = await import('@/services/articles/articleExtractionService');
         const content = await extractArticleContentFromHtml(
           url,
           html,

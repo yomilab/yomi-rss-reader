@@ -7,7 +7,7 @@
 /* Golos Text - Variable Font */
 @font-face {
   font-family: 'Golos Text';
-  src: url('../assets/fonts/Golos_Text/GolosText-VariableFont_wght.ttf') format('truetype-variations');
+  src: url('../assets/fonts/Golos_Text/GolosText-VariableFont_wght.woff2') format('woff2');
   font-weight: 400 900;
   font-style: normal;
   font-display: swap;

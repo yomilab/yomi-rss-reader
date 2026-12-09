@@ -275,7 +275,7 @@ describe('ManageFeedsWindow', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Edit Feed' });
     fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Loose Threads' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Choose an emoji' }));
-    fireEvent.click(screen.getByText('Pick rocket'));
+    fireEvent.click(await screen.findByText('Pick rocket'));
     fireEvent.click(within(dialog).getByLabelText('Tech'));
     await act(async () => {
       fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));

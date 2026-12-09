@@ -1,12 +1,45 @@
 import { loadPdfBytes } from '@/services/articles/pdfInlineService';
+import { waitForAnimationFrames } from '@/utils/waitForAnimationFrames';
 
 const PDF_RENDER_SCALE = 1.35;
+const MAX_RESIDENT_CANVASES = 6;
+const MAX_PIXELS_PER_PAGE = 24_000_000 / MAX_RESIDENT_CANVASES;
+const MAX_CANVAS_EDGE = 4096;
+const PAGE_GEOMETRY_BATCH_SIZE = 8;
+const PDF_FRAME_YIELD_MS = 48;
+const PDF_RENDER_FRAME_DEADLINE_MS = 100;
 
 type PdfJsModule = typeof import('pdfjs-dist');
 type PdfDocument = Awaited<ReturnType<PdfJsModule['getDocument']>['promise']>;
 type PdfPage = Awaited<ReturnType<PdfDocument['getPage']>>;
 type PdfLoadingTask = ReturnType<PdfJsModule['getDocument']>;
-type PdfRenderTask = ReturnType<PdfPage['render']>;
+
+interface PagePlaceholder {
+  element: HTMLDivElement;
+  measured: boolean;
+}
+
+interface ResidentPage {
+  canvas: HTMLCanvasElement;
+  page: PdfPage;
+  cancelRender: (() => void) | null;
+}
+
+interface PdfSession {
+  url: string;
+  controller: AbortController;
+  loadingTask: PdfLoadingTask | null;
+  placeholders: PagePlaceholder[];
+  wanted: Set<number>;
+  residents: Map<number, ResidentPage>;
+  failed: Set<number>;
+  rendering: boolean;
+  firstPageRendered: boolean;
+  layoutComplete: boolean;
+  renderComplete: boolean;
+  detachViewport: (() => void) | null;
+}
+
 
 let pdfJsModulePromise: Promise<PdfJsModule> | null = null;
 
@@ -27,20 +60,10 @@ function releaseCanvasMemory(canvas: HTMLCanvasElement): void {
   canvas.height = 0;
 }
 
-/**
- * ArticlePdfElement — owns PDF fetch/render lifecycle and releases pdf.js,
- * canvas, and byte buffers on cancel or disconnect.
- * Renders each pdf.js page to canvas and appends it immediately (not batched).
- */
+/** Owns one PDF and the canvas backing stores near the scroll viewport. */
 class ArticlePdfElement extends HTMLElement {
   private root: ShadowRoot;
-  private loadToken = 0;
-  private activeUrl: string | null = null;
-  private loadingTask: PdfLoadingTask | null = null;
-  private activeRenderTask: PdfRenderTask | null = null;
-  private pdfDocument: PdfDocument | null = null;
-  private renderedPages: PdfPage[] = [];
-  private releasePromise: Promise<void> = Promise.resolve();
+  private session: PdfSession | null = null;
   private loadingElement: HTMLDivElement | null = null;
   private pagesContainer: HTMLDivElement;
   private promptContainer: HTMLDivElement;
@@ -69,22 +92,21 @@ class ArticlePdfElement extends HTMLElement {
 
       .article-pdf-page {
         display: block;
+        position: relative;
         width: 100%;
         max-width: 100%;
-        height: auto;
         border-radius: 4px;
         background: #ffffff;
         box-shadow: 0 1px 6px var(--theme-shadow, rgba(0, 0, 0, 0.1));
       }
 
-      .article-pdf-progress {
+      .article-pdf-page > canvas {
+        position: absolute;
+        inset: 0;
+        display: block;
         width: 100%;
-        max-width: 420px;
-        padding: 10px 0 4px;
-        font-size: 13px;
-        line-height: 1.4;
-        text-align: center;
-        color: var(--theme-text-tertiary, #9a9a9a);
+        height: 100%;
+        border-radius: inherit;
       }
 
       .article-pdf-loading-overlay-host {
@@ -129,170 +151,298 @@ class ArticlePdfElement extends HTMLElement {
       return;
     }
 
-    if (trimmed === this.activeUrl && this.pdfDocument) {
-      return;
-    }
-
-    const token = this.loadToken + 1;
-    this.loadToken = token;
-    void this.beginLoad(trimmed, token);
+    if (trimmed === this.session?.url) return;
+    this.releaseResources();
+    const session: PdfSession = {
+      url: trimmed,
+      controller: new AbortController(),
+      loadingTask: null,
+      placeholders: [],
+      wanted: new Set(),
+      residents: new Map(),
+      failed: new Set(),
+      rendering: false,
+      firstPageRendered: false,
+      layoutComplete: false,
+      renderComplete: false,
+      detachViewport: null,
+    };
+    this.session = session;
+    this.showLoadingState();
+    this.dispatchPdfEvent('article-pdf-load-start');
+    void this.beginLoad(session);
   }
 
   cancelPendingWork(options?: { silent?: boolean }): void {
-    this.loadToken += 1;
-    void this.releaseResources();
-    if (!options?.silent && this.isConnected) {
-      this.showLoadingState();
-    }
+    this.releaseResources();
+    if (!options?.silent && this.isConnected) this.showLoadingState();
   }
 
   disconnectedCallback(): void {
-    this.loadToken += 1;
-    void this.releaseResources();
+    this.releaseResources();
   }
 
-  private async beginLoad(url: string, token: number): Promise<void> {
-    await this.releaseResources();
-    if (token !== this.loadToken) {
-      return;
-    }
-
-    this.showLoadingState();
-    this.dispatchPdfEvent('article-pdf-load-start');
-
-    const [result, pdfjs] = await Promise.all([
-      loadPdfBytes(url),
-      loadPdfJsModule(),
-    ]);
-
-    if (token !== this.loadToken) {
-      return;
-    }
-
-    if ('error' in result) {
-      this.activeUrl = url;
-      this.clearLoadingState();
-      this.showErrorState(result.error);
-      this.dispatchPdfEvent('article-pdf-load-error');
-      return;
-    }
-
-    this.activeUrl = url;
-    await this.renderPdf(result.bytes, token, pdfjs);
-  }
-
-  private async renderPdf(bytes: Uint8Array, token: number, pdfjs: PdfJsModule): Promise<void> {
-    this.clearPrompt();
+  private async beginLoad(session: PdfSession): Promise<void> {
+    const { controller: { signal }, url } = session;
 
     try {
-      if (token !== this.loadToken) {
+      const [result, pdfjs] = await Promise.all([
+        loadPdfBytes(url, signal),
+        loadPdfJsModule(),
+      ]);
+      if (signal.aborted || 'aborted' in result) return;
+
+      if ('error' in result) {
+        this.failLoad(result.error);
         return;
       }
 
-      const loadingTask = pdfjs.getDocument({ data: bytes });
-      this.loadingTask = loadingTask;
+      const loadingTask = pdfjs.getDocument({ data: result.bytes });
+      session.loadingTask = loadingTask;
       const pdf = await loadingTask.promise;
-      this.loadingTask = null;
+      if (signal.aborted) return;
+      const firstPage = await pdf.getPage(1);
+      if (signal.aborted) return;
 
-      if (token !== this.loadToken) {
-        await pdf.destroy();
-        return;
+      const viewport = firstPage.getViewport({ scale: 1 });
+      const fragment = document.createDocumentFragment();
+      for (let index = 0; index < pdf.numPages; index += 1) {
+        const element = document.createElement('div');
+        element.className = 'article-pdf-page';
+        element.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
+        session.placeholders.push({ element, measured: index === 0 });
+        fragment.appendChild(element);
       }
+      this.clearLoadingState();
+      this.pagesContainer.appendChild(fragment);
+      this.observeViewport(session, pdf);
+      void this.measurePageGeometry(session, pdf);
+    } catch (error) {
+      if (signal.aborted) return;
+      console.error('Failed to render PDF:', error);
+      this.failLoad('Could not render PDF.');
+    }
+  }
 
-      this.pdfDocument = pdf;
-      const totalPages = pdf.numPages;
-      const containerWidth = this.resolveRenderContainerWidth();
-      const progressFooter = totalPages > 1 ? this.createProgressFooter(totalPages) : null;
-      if (progressFooter) {
-        this.pagesContainer.appendChild(progressFooter);
+  private observeViewport(session: PdfSession, pdf: PdfDocument): void {
+    const { signal } = session.controller;
+    const scrollContainer = this.closest<HTMLElement>('.article-view-scroll');
+    const scrollTarget = scrollContainer ?? window;
+    const update = () => {
+      const viewport = scrollContainer?.getBoundingClientRect();
+      const top = Math.max(0, viewport?.top ?? 0);
+      const bottom = viewport && viewport.bottom > top
+        ? Math.min(window.innerHeight, viewport.bottom)
+        : window.innerHeight;
+      this.updateWindow(session, pdf, top, bottom);
+    };
+
+    let scheduled = false;
+    const schedule = () => {
+      if (scheduled || signal.aborted) return;
+      scheduled = true;
+      void this.yieldToUiThread(signal).then(() => {
+        scheduled = false;
+        if (!signal.aborted) update();
+      });
+    };
+
+    const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    resizeObserver?.observe(this);
+    if (scrollContainer) resizeObserver?.observe(scrollContainer);
+    scrollTarget.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    session.detachViewport = () => {
+      resizeObserver?.disconnect();
+      scrollTarget.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+    };
+    update();
+  }
+
+  private updateWindow(session: PdfSession, pdf: PdfDocument, top: number, bottom: number): void {
+    const { placeholders, residents } = session;
+    let low = 0;
+    const last = placeholders[placeholders.length - 1];
+    let high = last.element.getBoundingClientRect().height ? placeholders.length : 0;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (placeholders[middle].element.getBoundingClientRect().bottom <= top) low = middle + 1;
+      else high = middle;
+    }
+    const first = Math.min(low, placeholders.length - 1);
+    const wanted = new Set<number>([first]);
+    let after = first + 1;
+    while (
+      after < placeholders.length
+      && wanted.size < MAX_RESIDENT_CANVASES
+      && placeholders[after].element.getBoundingClientRect().top < bottom
+    ) {
+      wanted.add(after);
+      after += 1;
+    }
+    if (first > 0 && wanted.size < MAX_RESIDENT_CANVASES) wanted.add(first - 1);
+    if (after < placeholders.length && wanted.size < MAX_RESIDENT_CANVASES) wanted.add(after);
+
+    session.wanted = wanted;
+    for (const index of residents.keys()) {
+      if (!wanted.has(index)) this.evictPage(session, index);
+    }
+    if (!session.rendering) void this.renderWindow(session, pdf);
+  }
+
+  private async measurePageGeometry(session: PdfSession, pdf: PdfDocument): Promise<void> {
+    const { signal } = session.controller;
+    for (let start = 1; start < pdf.numPages && !signal.aborted; start += PAGE_GEOMETRY_BATCH_SIZE) {
+      await this.yieldToUiThread(signal);
+      if (signal.aborted) return;
+      const end = Math.min(start + PAGE_GEOMETRY_BATCH_SIZE, pdf.numPages);
+      const batch: Array<Promise<void>> = [];
+      for (let index = start; index < end; index += 1) {
+        if (session.placeholders[index].measured) continue;
+        batch.push(pdf.getPage(index + 1).then((page) => {
+          if (!signal.aborted) this.setPageGeometry(session, index, page);
+        }).catch(() => {
+          // Keep the estimated size if an individual page cannot be read.
+        }));
       }
+      await Promise.all(batch);
+    }
+    if (signal.aborted) return;
+    session.layoutComplete = true;
+    this.notifyRenderComplete(session);
+  }
 
-      for (let pageNum = 1; pageNum <= totalPages; pageNum += 1) {
-        if (token !== this.loadToken) {
-          break;
-        }
+  private setPageGeometry(session: PdfSession, index: number, page: PdfPage): void {
+    const placeholder = session.placeholders[index];
+    if (placeholder.measured) return;
+    const viewport = page.getViewport({ scale: 1 });
+    placeholder.element.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
+    placeholder.measured = true;
+  }
 
-        const page = await pdf.getPage(pageNum);
-        if (token !== this.loadToken) {
-          page.cleanup();
-          break;
-        }
-
-        const viewport = this.resolvePageViewport(page, containerWidth);
-        const canvas = document.createElement('canvas');
-        canvas.className = 'article-pdf-page';
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-
-        const context = canvas.getContext('2d');
-        if (!context) {
-          page.cleanup();
-          continue;
-        }
-
-        const renderTask = page.render({
-          canvasContext: context,
-          viewport,
-        });
-        this.activeRenderTask = renderTask;
-
-        try {
-          await renderTask.promise;
-        } catch {
-          page.cleanup();
-          if (token !== this.loadToken) {
-            releaseCanvasMemory(canvas);
+  private async renderWindow(session: PdfSession, pdf: PdfDocument): Promise<void> {
+    const { signal } = session.controller;
+    session.rendering = true;
+    try {
+      while (!signal.aborted) {
+        let next: number | undefined;
+        for (const index of session.wanted) {
+          if (!session.residents.has(index) && !session.failed.has(index)) {
+            next = index;
             break;
           }
-          continue;
-        } finally {
-          if (this.activeRenderTask === renderTask) {
-            this.activeRenderTask = null;
-          }
         }
-
-        if (token !== this.loadToken) {
-          releaseCanvasMemory(canvas);
-          page.cleanup();
-          break;
-        }
-
-        this.renderedPages.push(page);
-        if (pageNum === 1) {
-          this.clearLoadingState();
-          this.dispatchPdfEvent('article-pdf-first-page-rendered');
-        }
-
-        if (progressFooter) {
-          this.pagesContainer.insertBefore(canvas, progressFooter);
-          progressFooter.textContent = `Rendering page ${pageNum} of ${totalPages}…`;
-        } else {
-          this.pagesContainer.appendChild(canvas);
-        }
-
-        if (pageNum < totalPages) {
-          await this.yieldToUiThread();
+        if (next === undefined) break;
+        await this.renderPage(session, pdf, next);
+        if (!signal.aborted && session.residents.size < session.wanted.size) {
+          await this.yieldToUiThread(signal);
         }
       }
-
-      if (token !== this.loadToken) {
-        return;
-      }
-
-      if (progressFooter) {
-        progressFooter.remove();
-      }
-
-      this.dispatchPdfEvent('article-pdf-render-complete');
-    } catch (error) {
-      if (token !== this.loadToken) {
-        return;
-      }
-      console.error('Failed to render PDF:', error);
-      this.clearLoadingState();
-      this.showErrorState('Could not render PDF.');
-      this.dispatchPdfEvent('article-pdf-load-error');
+    } finally {
+      session.rendering = false;
     }
+
+    if (signal.aborted) return;
+    if (!session.firstPageRendered) {
+      this.failLoad('Could not render PDF.');
+      return;
+    }
+    this.notifyRenderComplete(session);
+  }
+
+  private async renderPage(session: PdfSession, pdf: PdfDocument, index: number): Promise<void> {
+    const { signal } = session.controller;
+    let page: PdfPage | undefined;
+    let resident: ResidentPage | undefined;
+    try {
+      page = await pdf.getPage(index + 1);
+      if (signal.aborted || !session.wanted.has(index)) return;
+      this.setPageGeometry(session, index, page);
+
+      const viewport = this.resolvePageViewport(page, this.resolveRenderContainerWidth());
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      resident = { canvas, page, cancelRender: null };
+      session.residents.set(index, resident);
+
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('PDF canvas context is unavailable');
+      await this.renderCanvas(resident, { canvasContext: context, viewport }, signal);
+      if (signal.aborted || session.residents.get(index) !== resident) return;
+
+      session.placeholders[index].element.appendChild(canvas);
+      if (!session.firstPageRendered) {
+        session.firstPageRendered = true;
+        this.dispatchPdfEvent('article-pdf-first-page-rendered');
+      }
+    } catch {
+      if (!signal.aborted && session.wanted.has(index) && (!resident || session.residents.get(index) === resident)) {
+        session.failed.add(index);
+        if (resident) this.evictPage(session, index);
+      }
+    } finally {
+      if (!resident && !signal.aborted) page?.cleanup();
+    }
+  }
+
+  private async renderCanvas(
+    resident: ResidentPage,
+    options: Parameters<PdfPage['render']>[0],
+    signal: AbortSignal,
+  ): Promise<void> {
+    let frameWait: AbortController | null = null;
+    let framesStalled = false;
+    let cancelled = false;
+    const cancelFrameWait = () => {
+      frameWait?.abort();
+      frameWait = null;
+    };
+    const start = (intent: 'display' | 'print') => {
+      const task = resident.page.render({ ...options, intent });
+      resident.cancelRender = () => {
+        cancelled = true;
+        cancelFrameWait();
+        task.cancel();
+      };
+
+      if (intent === 'display') {
+        task.onContinue = (scheduleChunk: () => void) => {
+          cancelFrameWait();
+          const wait = new AbortController();
+          frameWait = wait;
+          scheduleChunk();
+          // PDF.js schedules this chunk on rAF. If it stalls, cancelling the
+          // task also cancels its frame, and the same canvas can be reused.
+          void waitForAnimationFrames({ timeoutMs: PDF_RENDER_FRAME_DEADLINE_MS, signal: wait.signal })
+            .then((result) => {
+              if (result === 'timeout' && frameWait === wait) {
+                framesStalled = true;
+                task.cancel();
+              }
+            });
+        };
+      }
+      return task.promise;
+    };
+
+    try {
+      await start('display');
+    } catch (error) {
+      if (!framesStalled || cancelled || signal.aborted) throw error;
+      // The print renderer advances its chunks without animation frames.
+      await start('print');
+    } finally {
+      cancelFrameWait();
+      resident.cancelRender = null;
+    }
+  }
+
+  private notifyRenderComplete(session: PdfSession): void {
+    if (!session.layoutComplete || !session.firstPageRendered || session.rendering || session.renderComplete) return;
+    session.renderComplete = true;
+    this.dispatchPdfEvent('article-pdf-render-complete');
   }
 
   private resolveRenderContainerWidth(): number {
@@ -309,8 +459,12 @@ class ArticlePdfElement extends HTMLElement {
 
   private resolvePageViewport(page: PdfPage, containerWidth: number) {
     const unscaled = page.getViewport({ scale: 1 });
-    const maxWidth = Math.max(containerWidth, 320);
-    const scale = Math.min(PDF_RENDER_SCALE, maxWidth / unscaled.width);
+    const scale = Math.min(
+      PDF_RENDER_SCALE,
+      Math.max(containerWidth, 320) / unscaled.width,
+      MAX_CANVAS_EDGE / Math.max(unscaled.width, unscaled.height),
+      Math.sqrt(MAX_PIXELS_PER_PAGE / (unscaled.width * unscaled.height)),
+    );
     return page.getViewport({ scale });
   }
 
@@ -321,73 +475,46 @@ class ArticlePdfElement extends HTMLElement {
     }));
   }
 
-  private createProgressFooter(totalPages: number): HTMLDivElement {
-    const progress = document.createElement('div');
-    progress.className = 'article-pdf-progress';
-    progress.textContent = `Rendering page 1 of ${totalPages}…`;
-    return progress;
+  private yieldToUiThread(signal: AbortSignal) {
+    return waitForAnimationFrames({ timeoutMs: document.hidden ? 0 : PDF_FRAME_YIELD_MS, signal });
   }
 
-  private yieldToUiThread(): Promise<void> {
-    return new Promise((resolve) => {
-      requestAnimationFrame(() => resolve());
-    });
+  private evictPage(session: PdfSession, index: number): void {
+    const resident = session.residents.get(index);
+    if (!resident) return;
+    session.residents.delete(index);
+    try {
+      resident.cancelRender?.();
+    } catch {
+      // The PDF.js task may have ended just before eviction.
+    }
+    releaseCanvasMemory(resident.canvas);
+    resident.canvas.remove();
+    resident.page.cleanup();
   }
 
-  private async releaseResources(): Promise<void> {
-    this.releasePromise = this.releasePromise
-      .then(() => this.releaseResourcesInternal())
-      .catch(() => {});
-    return this.releasePromise;
-  }
-
-  private async releaseResourcesInternal(): Promise<void> {
-    const activeRenderTask = this.activeRenderTask;
-    this.activeRenderTask = null;
-    if (activeRenderTask) {
-      try {
-        activeRenderTask.cancel();
-      } catch {
-        // Ignore races when render is already finished.
-      }
+  private releaseResources(): void {
+    const session = this.session;
+    this.session = null;
+    if (session) {
+      session.controller.abort();
+      session.detachViewport?.();
+      session.detachViewport = null;
+      for (const index of session.residents.keys()) this.evictPage(session, index);
+      session.placeholders = [];
+      session.wanted.clear();
+      void session.loadingTask?.destroy().catch(() => {});
+      session.loadingTask = null;
     }
-
-    const loadingTask = this.loadingTask;
-    this.loadingTask = null;
-    if (loadingTask) {
-      try {
-        await loadingTask.destroy();
-      } catch {
-        // Ignore races when a load is cancelled mid-flight.
-      }
-    }
-
-    for (const page of this.renderedPages) {
-      try {
-        page.cleanup();
-      } catch {
-        // Ignore cleanup races.
-      }
-    }
-    this.renderedPages = [];
-
-    for (const canvas of this.pagesContainer.querySelectorAll('canvas')) {
-      releaseCanvasMemory(canvas);
-    }
+    this.clearLoadingState();
     this.pagesContainer.replaceChildren();
-
-    const document = this.pdfDocument;
-    this.pdfDocument = null;
-    if (document) {
-      try {
-        await document.destroy();
-      } catch {
-        // Ignore destroy races.
-      }
-    }
-
-    this.activeUrl = null;
     this.clearPrompt();
+  }
+
+  private failLoad(message: string): void {
+    this.releaseResources();
+    this.showErrorState(message);
+    this.dispatchPdfEvent('article-pdf-load-error');
   }
 
   private showLoadingState(): void {
@@ -417,13 +544,6 @@ class ArticlePdfElement extends HTMLElement {
   }
 
   private showErrorState(message: string): void {
-    this.clearLoadingState();
-    for (const canvas of this.pagesContainer.querySelectorAll('canvas')) {
-      releaseCanvasMemory(canvas);
-    }
-    this.pagesContainer.replaceChildren();
-    this.promptContainer.replaceChildren();
-
     const paragraph = document.createElement('p');
     paragraph.textContent = message;
 

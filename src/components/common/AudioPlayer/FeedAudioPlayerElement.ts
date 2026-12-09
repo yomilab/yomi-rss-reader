@@ -190,7 +190,10 @@ class FeedAudioPlayerElement extends HTMLElement {
       .play:hover:not(:disabled) { background: color-mix(in srgb, var(--ap-accent) 88%, #fff); }
       .play svg { width: 20px; height: 20px; }
 
-      .player[data-status="loading"] .play svg { animation: ap-pulse 1s ease-in-out infinite; }
+      .player[data-status="loading"] .play svg {
+        animation: ap-pulse 1s ease-in-out infinite;
+        animation-play-state: var(--window-animation-play-state, running);
+      }
 
       @keyframes ap-pulse { 50% { opacity: 0.45; } }
 

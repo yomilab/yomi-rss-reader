@@ -1,5 +1,6 @@
 import React from 'react';
 import { motion } from 'motion/react';
+import { SkeletonShimmer } from '@/components/common/SkeletonShimmer';
 import './ArticleList.css';
 
 interface ArticleListSkeletonProps {
@@ -15,6 +16,7 @@ export const ArticleListHeaderSkeleton: React.FC = () => {
       <div className="article-list-subtitle" style={{ display: 'flex', alignItems: 'center', height: '1.2em' }}>
         <div className="skeleton-placeholder skeleton-header-subtitle" />
       </div>
+      <SkeletonShimmer />
     </div>
   );
 };
@@ -55,9 +57,13 @@ export const ArticleListSkeleton: React.FC<ArticleListSkeletonProps> = ({ classN
 export const ArticleListSkeletonGroup = React.forwardRef<HTMLDivElement, { count?: number; animateEntry?: boolean }>(
   ({ count = ARTICLE_LIST_SKELETON_ROW_COUNT, animateEntry = true }, ref) => {
     // Temporary array discarded when the skeleton unmounts; bound is ARTICLE_LIST_SKELETON_ROW_COUNT.
-    const items = Array.from({ length: count }).map((_, i) => (
-      <ArticleListSkeleton key={i} />
-    ));
+    const items = (
+      <>
+        {Array.from({ length: count }, (_, index) => <ArticleListSkeleton key={index} />)}
+        <div className="article-list-skeleton-fill skeleton-placeholder" aria-hidden="true" />
+        <SkeletonShimmer key={count} />
+      </>
+    );
 
     if (!animateEntry) {
       return (

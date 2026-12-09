@@ -155,7 +155,7 @@ pub fn run() {
                 DiagnosticsState::load(&app.handle()).map_err(std::io::Error::other)?;
             let diagnostics_arc = Arc::new(diagnostics_state);
             db_state.spawn_integrity_check_if_needed(Arc::clone(&diagnostics_arc));
-            start_background_monitoring(Arc::clone(&diagnostics_arc));
+            start_background_monitoring(app.handle(), Arc::clone(&diagnostics_arc));
             let app_icon_state =
                 AppIconState::load(&app.handle()).map_err(std::io::Error::other)?;
 
@@ -188,8 +188,8 @@ pub fn run() {
             app.manage(settings_state);
             app.manage(Arc::new(shell::background::BackgroundState::default()));
             shell::background::apply(&app.handle());
-            app.manage(Arc::new(ArticleWindowState::new()));
-            app.manage(Arc::new(UpdateWindowState::new()));
+            app.manage(ArticleWindowState::new());
+            app.manage(UpdateWindowState::new());
             app.manage(Arc::new(ManageFeedsWindowState::default()));
             let assistant_state =
                 AssistantState::load(&app.handle(), db_state.clone()).map_err(std::io::Error::other)?;
@@ -366,6 +366,11 @@ pub fn run() {
                         eprintln!("[Yomi Reader] Failed to checkpoint database WAL on exit: {error}");
                     }
                     db_state.mark_clean_shutdown();
+                }
+                if let Some(diagnostics) = app_handle.try_state::<Arc<DiagnosticsState>>() {
+                    if let Err(error) = diagnostics.shutdown_logging() {
+                        eprintln!("[Yomi Reader] Failed to flush diagnostics on exit: {error}");
+                    }
                 }
                 system::install_staged_update(app_handle);
             }

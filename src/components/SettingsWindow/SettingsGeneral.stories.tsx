@@ -11,6 +11,7 @@ import {
 } from './settingsIcons';
 import { GeneralPane } from './panes/GeneralPane';
 import type { SettingsWindowState } from './useSettingsWindowState';
+import './SecondaryWindowChrome.css';
 import './SettingsWindow.css';
 
 // SettingsWindow.tsx pulls the live settings hook (not mockable here), so the

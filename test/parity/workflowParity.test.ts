@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
-import { parseFeed } from "@/services/feeds/feedsFetcher";
+import { parseFeed } from "@/services/feeds/feedParser";
 import { normalizeFeedUrl, parseOpmlEntries } from "@/services/feeds/opmlImportService";
 import { opmlExportService } from "@/services/feeds/opmlExportService";
 import { feedsManager } from "@/services/feeds/feedsManager";

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, type RefObject } from 'react';
 import type { Article } from '@/types/article';
 import type { ArticleViewOverlayPhase } from '@/contexts/FeedContext';
 import {
@@ -14,12 +14,13 @@ import {
 } from '@/services/shortcuts/shortcutService';
 import { animateElementScrollTop, getScrollableBottom } from '@/utils/fixedTimeScroll';
 import { recordRobustnessEvent } from '@/services/diagnostics/robustnessMetrics';
-import { resolveArticleListFocusHash, resolveArticleListFocusIndex } from '../articleListKeyboardFocus';
+import { resolveArticleListFocusHash } from '../articleListKeyboardFocus';
 import { focusSidebarSelection, isFocusSidebarKey, sidebarVimStep } from '@/components/Sidebar/sidebarKeyboardNav';
 
 interface UseArticleListKeyboardNavigationOptions {
   articleListRef: RefObject<HTMLDivElement>;
   filteredArticles: Article[];
+  articleIndexByHash?: ReadonlyMap<string, number>;
   keyboardFocusHash: string | null;
   activeArticleHash: string | null;
   articleViewOverlayPhase: ArticleViewOverlayPhase;
@@ -31,6 +32,7 @@ interface UseArticleListKeyboardNavigationOptions {
 export const useArticleListKeyboardNavigation = ({
   articleListRef,
   filteredArticles,
+  articleIndexByHash,
   keyboardFocusHash,
   activeArticleHash,
   articleViewOverlayPhase,
@@ -46,6 +48,12 @@ export const useArticleListKeyboardNavigation = ({
 
   const filteredArticlesRef = useRef(filteredArticles);
   filteredArticlesRef.current = filteredArticles;
+  const indexByHash = useMemo(() => {
+    if (articleIndexByHash) return articleIndexByHash;
+    return new Map(filteredArticles.map((article, index) => [article.hash, index]));
+  }, [articleIndexByHash, filteredArticles]);
+  const indexByHashRef = useRef(indexByHash);
+  indexByHashRef.current = indexByHash;
 
   const articleViewOverlayPhaseRef = useRef(articleViewOverlayPhase);
   articleViewOverlayPhaseRef.current = articleViewOverlayPhase;
@@ -60,14 +68,16 @@ export const useArticleListKeyboardNavigation = ({
   scrollKeyboardFocusIntoViewRef.current = scrollKeyboardFocusIntoView;
 
   const focusIndexRef = useRef(-1);
+  const stopCoveredHoldRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    focusIndexRef.current = resolveArticleListFocusIndex(
-      filteredArticles,
-      keyboardFocusHash,
-      activeArticleHash,
-    );
-  }, [keyboardFocusHash, activeArticleHash, filteredArticles]);
+    const hash = resolveArticleListFocusHash(keyboardFocusHash, activeArticleHash);
+    focusIndexRef.current = hash === null ? -1 : indexByHash.get(hash) ?? -1;
+  }, [keyboardFocusHash, activeArticleHash, indexByHash]);
+
+  useEffect(() => {
+    if (articleViewOverlayPhase !== 'closed') stopCoveredHoldRef.current?.();
+  }, [articleViewOverlayPhase]);
 
   useEffect(() => {
     const KEY_REPEAT_STEP_MS = 85;
@@ -80,6 +90,7 @@ export const useArticleListKeyboardNavigation = ({
     const VIM_SEQUENCE_TIMEOUT_MS = 700;
     let holdDirection: -1 | 1 | 0 = 0;
     let holdRafId: number | null = null;
+    let focusScrollFrameId: number | null = null;
     // RAF repeat is armed only after the OS confirms a hold (e.repeat) or the
     // fallback timer fires. A tap never arms it, so a tap is always one step.
     let holdArmed = false;
@@ -117,8 +128,19 @@ export const useArticleListKeyboardNavigation = ({
       return key === 'j' || key === 'k';
     };
 
+    const cancelFocusScroll = () => {
+      if (focusScrollFrameId !== null) {
+        cancelAnimationFrame(focusScrollFrameId);
+        focusScrollFrameId = null;
+      }
+    };
+
     const keepHashInView = (hash: string) => {
-      scrollKeyboardFocusIntoViewRef.current(hash);
+      cancelFocusScroll();
+      focusScrollFrameId = requestAnimationFrame(() => {
+        focusScrollFrameId = null;
+        if (!isArticleListCovered()) scrollKeyboardFocusIntoViewRef.current(hash);
+      });
     };
 
     const clearPendingTopSequence = () => {
@@ -211,11 +233,8 @@ export const useArticleListKeyboardNavigation = ({
     };
 
     const resolveCurrentFocusIndex = (): number => {
-      const resolved = resolveArticleListFocusIndex(
-        filteredArticlesRef.current,
-        keyboardFocusHashRef.current,
-        activeArticleHashRef.current,
-      );
+      const hash = resolveArticleListFocusHash(keyboardFocusHashRef.current, activeArticleHashRef.current);
+      const resolved = hash === null ? -1 : indexByHashRef.current.get(hash) ?? -1;
       if (resolved >= 0) {
         focusIndexRef.current = resolved;
       }
@@ -241,19 +260,12 @@ export const useArticleListKeyboardNavigation = ({
         keyboardFocusHashRef.current,
         activeArticleHashRef.current,
       );
-      if (nextArticle.hash === focusedHash) {
-        requestAnimationFrame(() => {
-          keepHashInView(nextArticle.hash);
-        });
-        return;
+      if (nextArticle.hash !== focusedHash) {
+        focusIndexRef.current = nextIndex;
+        keyboardFocusHashRef.current = nextArticle.hash;
+        setKeyboardFocusHashRef.current(nextArticle.hash);
       }
-
-      focusIndexRef.current = nextIndex;
-      keyboardFocusHashRef.current = nextArticle.hash;
-      setKeyboardFocusHashRef.current(nextArticle.hash);
-      requestAnimationFrame(() => {
-        keepHashInView(nextArticle.hash);
-      });
+      keepHashInView(nextArticle.hash);
     };
 
     // `recordIfActive`: count a safety-net stop of an armed hold (cover, modal,
@@ -329,7 +341,7 @@ export const useArticleListKeyboardNavigation = ({
           keyboardFocusHashRef.current,
           activeArticleHashRef.current,
         );
-        const resolvedFocusHash = focusedHash && articles.some((article) => article.hash === focusedHash)
+        const resolvedFocusHash = focusedHash && indexByHashRef.current.has(focusedHash)
           ? focusedHash
           : null;
         const firstHash = articles[0]?.hash;
@@ -339,9 +351,7 @@ export const useArticleListKeyboardNavigation = ({
           focusIndexRef.current = 0;
           keyboardFocusHashRef.current = firstHash;
           setKeyboardFocusHashRef.current(firstHash);
-          requestAnimationFrame(() => {
-            keepHashInView(firstHash);
-          });
+          keepHashInView(firstHash);
           return;
         }
 
@@ -390,11 +400,12 @@ export const useArticleListKeyboardNavigation = ({
     // Keyup never arrives if focus leaves the window (Cmd+Tab) mid-hold.
     const handleWindowBlur = () => {
       resetHold(true);
+      cancelFocusScroll();
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        resetHold(true);
+        handleWindowBlur();
       }
     };
 
@@ -410,15 +421,17 @@ export const useArticleListKeyboardNavigation = ({
     });
     window.addEventListener('blur', handleWindowBlur);
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    stopCoveredHoldRef.current = handleWindowBlur;
 
     return () => {
+      stopCoveredHoldRef.current = null;
       unregisterKeyDown();
       unregisterKeyUp();
       window.removeEventListener('blur', handleWindowBlur);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearPendingTopSequence();
       cancelActiveScrollAnimation();
-      resetHold(true);
+      handleWindowBlur();
     };
   }, [articleListRef]);
 };

@@ -1,18 +1,20 @@
-use crate::db::{
-    get_feeds_by_ids, list_scheduler_feed_entries, update_feed, DbState, FeedRecord, FeedUpdate,
-};
+use crate::db::feeds::{get_feeds_for_execution_by_ids, FeedForExecution};
+use crate::db::{list_scheduler_feed_entries, with_savepoint, DbState};
 use crate::diagnostics::robustness::{record, record_many, RobustnessCounter};
-use crate::feeds::{store_parsed_feed_content, StoreParsedFeedRequest};
-use crate::net::{feeds_abort_request, fetch_with_cache, FeedFetchWithCacheRequest};
+use crate::feeds::store_fetched_feed_content;
+use crate::net::{
+    feed_body_hard_cap_bytes, feed_request_cancelled_error, fetch_with_cache,
+    is_feed_request_cancelled, FeedFetchWithCacheRequest,
+};
 use crate::scheduler::run_plan::{
     boosts_to_map, create_scheduler_run_plan, scheduler_feed_entry_from_scheduler_row,
 };
 use crate::scheduler::types::{
-    FeedPriorityEntry, SchedulerNativeCycleCompletePayload, SchedulerNativeCycleFeedPayload,
-    SchedulerNativeCycleFeedResult, SchedulerNativeCyclePreviewRequest,
-    SchedulerNativeCyclePreviewResponse, SchedulerNativeCycleStartPayload,
-    SCHEDULER_NATIVE_CYCLE_COMPLETE_EVENT, SCHEDULER_NATIVE_CYCLE_FEED_EVENT,
-    SCHEDULER_NATIVE_CYCLE_START_EVENT,
+    FeedPriorityEntry, SchedulerNativeCycleCompletePayload, SchedulerNativeCycleFeedBatchPayload,
+    SchedulerNativeCycleFeedPayload, SchedulerNativeCycleFeedResult,
+    SchedulerNativeCyclePreviewRequest, SchedulerNativeCyclePreviewResponse,
+    SchedulerNativeCycleStartPayload, SCHEDULER_NATIVE_CYCLE_COMPLETE_EVENT,
+    SCHEDULER_NATIVE_CYCLE_FEED_EVENT, SCHEDULER_NATIVE_CYCLE_START_EVENT,
 };
 use crate::scheduler::webview_delivery::emit_scheduler_payload_to_main_webview;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -20,38 +22,32 @@ use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
+use tokio::sync::{mpsc, watch, Semaphore, SemaphorePermit};
 
 const DEFAULT_NATIVE_CYCLE_CONCURRENCY: usize = 3;
 const MAX_NATIVE_CYCLE_CONCURRENCY: usize = 8;
+const PROGRESS_BATCH_SIZE: usize = 16;
+const PROGRESS_BATCH_DELAY: Duration = Duration::from_millis(350);
+const MEMORY_RECLAIM_INTERVAL: Duration = Duration::from_secs(60);
+// Three maximum-size bodies can run at default concurrency. Reserve before
+// the HTTP deadline starts so download slots never deadlock on partial bodies.
+const ACTIVE_BODY_BUDGET_BYTES: u32 = 96 * 1024 * 1024;
+static ACTIVE_BODY_BUDGET: Semaphore = Semaphore::const_new(ACTIVE_BODY_BUDGET_BYTES as usize);
 
-struct ActiveNativeCycle {
-    cancelled: bool,
-    request_ids: Vec<String>,
-}
-
-static ACTIVE_CYCLES: Lazy<Mutex<HashMap<String, ActiveNativeCycle>>> =
+static ACTIVE_CYCLES: Lazy<Mutex<HashMap<String, watch::Sender<bool>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Cancel an in-flight native cycle: stop new chunks and abort registered fetches.
+/// Stop new feeds and interrupt in-flight downloads, including budget waits.
 #[tauri::command(rename_all = "camelCase")]
 pub fn scheduler_cancel_native_cycle(cycle_id: String) -> Result<(), String> {
-    let request_ids = {
-        let mut cycles = ACTIVE_CYCLES
-            .lock()
-            .map_err(|_| "Failed to lock native cycle registry.".to_string())?;
-        if let Some(cycle) = cycles.get_mut(&cycle_id) {
-            cycle.cancelled = true;
-            cycle.request_ids.clone()
-        } else {
-            Vec::new()
-        }
-    };
-
-    for request_id in request_ids {
-        let _ = feeds_abort_request(request_id);
+    let cycles = ACTIVE_CYCLES
+        .lock()
+        .map_err(|_| "Failed to lock native cycle registry.".to_string())?;
+    if let Some(cancel) = cycles.get(&cycle_id) {
+        cancel.send_replace(true);
     }
-
     Ok(())
 }
 
@@ -59,55 +55,36 @@ struct CycleRegistryGuard(Option<String>);
 
 impl Drop for CycleRegistryGuard {
     fn drop(&mut self) {
-        if let Some(cycle_id) = self.0.take() {
-            unregister_cycle(&cycle_id);
+        if let Some(cycle_id) = &self.0 {
+            if let Ok(mut cycles) = ACTIVE_CYCLES.lock() {
+                cycles.remove(cycle_id);
+            }
         }
     }
 }
 
-fn register_cycle(cycle_id: &str) -> Result<(), String> {
+fn register_cycle(cycle_id: &str) -> Result<watch::Receiver<bool>, String> {
     let mut cycles = ACTIVE_CYCLES
         .lock()
         .map_err(|_| "Failed to lock native cycle registry.".to_string())?;
-    cycles.insert(
-        cycle_id.to_string(),
-        ActiveNativeCycle {
-            cancelled: false,
-            request_ids: Vec::new(),
-        },
-    );
-    Ok(())
-}
-
-fn unregister_cycle(cycle_id: &str) {
-    if let Ok(mut cycles) = ACTIVE_CYCLES.lock() {
-        cycles.remove(cycle_id);
+    if cycles.contains_key(cycle_id) {
+        return Err("Native cycle is already running.".to_string());
     }
+    let (cancel, receiver) = watch::channel(false);
+    cycles.insert(cycle_id.to_string(), cancel);
+    Ok(receiver)
 }
 
-fn is_cycle_cancelled(cycle_id: &str) -> bool {
-    ACTIVE_CYCLES
-        .lock()
-        .ok()
-        .and_then(|cycles| cycles.get(cycle_id).map(|cycle| cycle.cancelled))
-        .unwrap_or(false)
+fn is_cycle_cancelled(cancellation: Option<&watch::Receiver<bool>>) -> bool {
+    cancellation.is_some_and(|receiver| *receiver.borrow())
 }
 
-fn register_request_id(cycle_id: &str, request_id: String) {
-    let already_cancelled = {
-        let Ok(mut cycles) = ACTIVE_CYCLES.lock() else {
-            return;
-        };
-        let Some(cycle) = cycles.get_mut(cycle_id) else {
-            return;
-        };
-        cycle.request_ids.push(request_id.clone());
-        cycle.cancelled
-    };
-    // Cancel may have flipped between chunk check and register — abort immediately.
-    if already_cancelled {
-        let _ = feeds_abort_request(request_id);
-    }
+fn is_background_cycle(request: &SchedulerNativeCyclePreviewRequest) -> bool {
+    let cycle_id = request.cycle_id.as_deref().unwrap_or_default();
+    !cycle_id.starts_with("fg-")
+        && request
+            .background
+            .unwrap_or_else(|| cycle_id.starts_with("native-"))
 }
 
 pub async fn preview_native_refresh_cycle(
@@ -116,21 +93,21 @@ pub async fn preview_native_refresh_cycle(
     request: SchedulerNativeCyclePreviewRequest,
 ) -> Result<SchedulerNativeCyclePreviewResponse, String> {
     let now_ms = request.now_ms.unwrap_or_else(current_time_ms);
-    let options = request.options.clone().unwrap_or_default();
-    let boosts = boosts_to_map(request.boosts.clone());
+    let background = is_background_cycle(&request);
+    let options = request.options.unwrap_or_default();
+    let boosts = boosts_to_map(request.boosts);
     let execute = request.execute.unwrap_or(false);
     let concurrency = request
         .concurrency
         .unwrap_or(DEFAULT_NATIVE_CYCLE_CONCURRENCY)
         .clamp(1, MAX_NATIVE_CYCLE_CONCURRENCY);
-    let cycle_id = request.cycle_id.clone();
-
-    let _cycle_guard = if let Some(ref id) = cycle_id {
-        register_cycle(id)?;
-        CycleRegistryGuard(Some(id.clone()))
+    let cycle_id = request.cycle_id;
+    let cancellation = if execute {
+        cycle_id.as_deref().map(register_cycle).transpose()?
     } else {
-        CycleRegistryGuard(None)
+        None
     };
+    let _cycle_guard = CycleRegistryGuard(if execute { cycle_id.clone() } else { None });
 
     let entries = db
         .read(|connection| {
@@ -144,23 +121,22 @@ pub async fn preview_native_refresh_cycle(
 
     let plan = create_scheduler_run_plan(&entries, entries.len(), &boosts, now_ms, &options);
 
-    let mut prioritized = plan.prioritized.clone();
-    if let Some(max_feeds) = request.max_feeds {
-        prioritized.truncate(max_feeds);
-    }
-
-    let queued_count = prioritized.len();
-    let queued_feed_ids: Vec<String> = prioritized
-        .iter()
-        .map(|entry| entry.entry.feed_id.clone())
-        .collect();
+    drop(entries);
+    let queued_count = request
+        .max_feeds
+        .unwrap_or(usize::MAX)
+        .min(plan.prioritized.len());
+    let prioritized = &plan.prioritized[..queued_count];
     if execute && queued_count > 0 {
         emit_scheduler_payload_to_main_webview(
             app,
             SCHEDULER_NATIVE_CYCLE_START_EVENT,
             &SchedulerNativeCycleStartPayload {
                 queued_count,
-                feed_ids: queued_feed_ids,
+                feed_ids: prioritized
+                    .iter()
+                    .map(|entry| entry.entry.feed_id.clone())
+                    .collect(),
                 cycle_id: cycle_id.clone(),
             },
             "Scheduler",
@@ -177,102 +153,98 @@ pub async fn preview_native_refresh_cycle(
     if execute && queued_count > 0 {
         let force_refresh_feed_ids: HashSet<String> = options
             .force_refresh_feed_ids
-            .clone()
             .unwrap_or_default()
             .into_iter()
             .collect();
+        let (progress_sender, progress_worker) = if background {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let app = app.clone();
+            let cycle_id = cycle_id.clone();
+            let worker =
+                tauri::async_runtime::spawn(batch_background_progress(receiver, move |feeds| {
+                    emit_scheduler_payload_to_main_webview(
+                        &app,
+                        SCHEDULER_NATIVE_CYCLE_FEED_EVENT,
+                        &SchedulerNativeCycleFeedBatchPayload {
+                            feeds,
+                            cycle_id: cycle_id.as_deref(),
+                        },
+                        "Scheduler",
+                    );
+                }));
+            (Some(sender), Some(worker))
+        } else {
+            (None, None)
+        };
 
-        let force_refresh_feed_ids = &force_refresh_feed_ids;
-        let cycle_id_ref = &cycle_id;
-        // Sliding window: a slow or timing-out feed holds one slot only, and
-        // each feed reports its FEED event as soon as it settles (the old
-        // lock-step chunks waited for the slowest feed of every chunk).
-        cancelled = drive_feed_window(
-            &prioritized,
+        let window = drive_feed_window(
+            prioritized,
             concurrency,
-            || {
-                cycle_id_ref
-                    .as_ref()
-                    .is_some_and(|id| is_cycle_cancelled(id))
-            },
-            move |batch| {
+            || is_cycle_cancelled(cancellation.as_ref()),
+            |batch| {
                 let batch_ids: Vec<String> = batch
                     .iter()
                     .map(|entry| entry.entry.feed_id.clone())
                     .collect();
                 async move {
                     let feeds_by_id = db
-                        .read(move |connection| get_feeds_by_ids(connection, &batch_ids))
+                        .read(move |connection| {
+                            get_feeds_for_execution_by_ids(connection, &batch_ids)
+                        })
                         .await?;
-                    // Feeds deleted between planning and execution are skipped
-                    // so one missing row cannot abort the rest of the cycle.
-                    Ok(resolve_chunk_feeds(batch, &feeds_by_id))
+                    Ok(resolve_chunk_feeds(batch, feeds_by_id))
                 }
             },
-            move |_entry, feed: FeedRecord| {
+            |_entry, feed: FeedForExecution| {
                 let force_refresh = force_refresh_feed_ids.contains(&feed.id);
-                let request_id = cycle_id_ref
-                    .as_ref()
-                    .map(|cid| format!("{}:{}", cid, feed.id));
-                if let Some(cid) = cycle_id_ref.as_ref() {
-                    if let Some(rid) = request_id.clone() {
-                        register_request_id(cid, rid);
-                    }
-                }
-                refresh_single_feed_native(db, feed, force_refresh, request_id)
+                let request_id = cycle_id.as_ref().map(|id| format!("{id}:{}", feed.id));
+                refresh_single_feed_native(
+                    db,
+                    feed,
+                    force_refresh,
+                    request_id,
+                    cancellation.clone(),
+                )
             },
-            |entry, result: Result<NativeFeedRefreshOutcome, String>| {
-                let request_id = cycle_id
-                    .as_ref()
-                    .map(|cid| format!("{}:{}", cid, entry.entry.feed_id));
-                let feed_result = match result {
-                    Ok(outcome) => {
-                        match outcome.status.as_str() {
-                            "changed" => changed_feeds += 1,
-                            "not-modified" => not_modified_feeds += 1,
-                            _ => {}
-                        }
-                        inserted_articles += outcome.inserted_count.unwrap_or(0);
-                        SchedulerNativeCycleFeedResult {
-                            feed_id: entry.entry.feed_id.clone(),
-                            status: outcome.status,
-                            inserted_count: outcome.inserted_count,
-                            error: None,
-                        }
-                    }
-                    Err(error) => {
-                        failed_feeds += 1;
-                        SchedulerNativeCycleFeedResult {
-                            feed_id: entry.entry.feed_id.clone(),
-                            status: "failed".to_string(),
-                            inserted_count: None,
-                            error: Some(error),
-                        }
-                    }
-                };
+            |entry, result| {
+                let feed_result = result_for_feed(&entry.entry.feed_id, result);
+                match feed_result.status.as_str() {
+                    "changed" => changed_feeds += 1,
+                    "not-modified" => not_modified_feeds += 1,
+                    "failed" => failed_feeds += 1,
+                    _ => {}
+                }
+                inserted_articles += feed_result.inserted_count.unwrap_or_default();
 
-                emit_scheduler_payload_to_main_webview(
-                    app,
-                    SCHEDULER_NATIVE_CYCLE_FEED_EVENT,
-                    &SchedulerNativeCycleFeedPayload {
-                        feed_id: feed_result.feed_id.clone(),
-                        inserted_count: feed_result.inserted_count,
-                        error: feed_result.error.clone(),
-                        cycle_id: cycle_id.clone(),
-                        request_id,
-                    },
-                    "Scheduler",
-                );
+                if let Some(sender) = &progress_sender {
+                    let _ = sender.send(feed_result.clone());
+                } else {
+                    // Foreground must reveal its first rows before any slower
+                    // feed in the window or a background flush timer settles.
+                    emit_scheduler_payload_to_main_webview(
+                        app,
+                        SCHEDULER_NATIVE_CYCLE_FEED_EVENT,
+                        &SchedulerNativeCycleFeedPayload {
+                            feed: &feed_result,
+                            cycle_id: cycle_id.clone(),
+                            request_id: cycle_id
+                                .as_ref()
+                                .map(|id| format!("{id}:{}", feed_result.feed_id)),
+                        },
+                        "Scheduler",
+                    );
+                }
                 feed_results.push(feed_result);
             },
         )
-        .await?;
+        .await;
 
-        if !cancelled {
-            if let Some(ref id) = cycle_id {
-                cancelled = is_cycle_cancelled(id);
-            }
+        drop(progress_sender);
+        if let Some(worker) = progress_worker {
+            let _ = worker.await;
+            schedule_cycle_memory_reclamation(db.clone());
         }
+        cancelled = window? || is_cycle_cancelled(cancellation.as_ref());
 
         emit_scheduler_payload_to_main_webview(
             app,
@@ -291,7 +263,7 @@ pub async fn preview_native_refresh_cycle(
     }
 
     Ok(SchedulerNativeCyclePreviewResponse {
-        plan,
+        plan: (!execute).then_some(plan),
         queued_count,
         executed_feed_count: feed_results.len(),
         changed_feeds,
@@ -368,88 +340,166 @@ where
     }
 }
 
+async fn batch_background_progress(
+    mut receiver: mpsc::UnboundedReceiver<SchedulerNativeCycleFeedResult>,
+    mut emit: impl FnMut(Vec<SchedulerNativeCycleFeedResult>),
+) {
+    while let Some(first) = receiver.recv().await {
+        let deadline = tokio::time::Instant::now() + PROGRESS_BATCH_DELAY;
+        let mut feeds = Vec::with_capacity(PROGRESS_BATCH_SIZE);
+        feeds.push(first);
+        while feeds.len() < PROGRESS_BATCH_SIZE {
+            match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                Ok(Some(feed)) => feeds.push(feed),
+                _ => break,
+            }
+        }
+        emit(feeds);
+    }
+}
+
+fn schedule_cycle_memory_reclamation(db: DbState) {
+    static LAST_RUN: Mutex<Option<Instant>> = Mutex::new(None);
+    let Ok(mut last_run) = LAST_RUN.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    if last_run.is_some_and(|last| now.duration_since(last) < MEMORY_RECLAIM_INTERVAL) {
+        return;
+    }
+    *last_run = Some(now);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = db.with_writer(|connection| {
+            connection
+                .execute_batch("PRAGMA shrink_memory")
+                .map_err(|error| error.to_string())
+        });
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            }
+            // SAFETY: A null zone asks the system allocator to relieve all zones.
+            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        }
+    });
+}
+
 struct NativeFeedRefreshOutcome {
-    status: String,
-    inserted_count: Option<i64>,
+    not_modified: bool,
+    inserted_count: i64,
+    article_count: Option<i64>,
+    unread_count: Option<i64>,
+}
+
+fn result_for_feed(
+    feed_id: &str,
+    result: Result<NativeFeedRefreshOutcome, String>,
+) -> SchedulerNativeCycleFeedResult {
+    match result {
+        Ok(outcome) => SchedulerNativeCycleFeedResult {
+            feed_id: feed_id.to_string(),
+            status: if outcome.not_modified {
+                "not-modified"
+            } else {
+                "changed"
+            }
+            .to_string(),
+            inserted_count: Some(outcome.inserted_count),
+            article_count: outcome.article_count,
+            unread_count: outcome.unread_count,
+            error: None,
+        },
+        Err(error) => SchedulerNativeCycleFeedResult {
+            feed_id: feed_id.to_string(),
+            status: if is_feed_request_cancelled(&error) {
+                "cancelled"
+            } else {
+                "failed"
+            }
+            .to_string(),
+            inserted_count: None,
+            article_count: None,
+            unread_count: None,
+            error: Some(error),
+        },
+    }
+}
+
+async fn reserve_body_budget(
+    semaphore: &Semaphore,
+    budget: u32,
+    body_limit: u64,
+) -> Result<SemaphorePermit<'_>, String> {
+    // A user-configured cap larger than the budget can run exclusively.
+    let permits = body_limit.min(u64::from(budget)) as u32;
+    semaphore
+        .acquire_many(permits)
+        .await
+        .map_err(|_| feed_request_cancelled_error())
 }
 
 async fn refresh_single_feed_native(
     db: &DbState,
-    feed: FeedRecord,
+    feed: FeedForExecution,
     force_refresh: bool,
     request_id: Option<String>,
+    mut cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<NativeFeedRefreshOutcome, String> {
-    // A manual/forced refresh must bypass conditional GET so the server returns
-    // 200 with a full body instead of a 304. The 60s cooldown + forceNetwork
-    // bypass in the renderer prevents spamming, so stripping etag/last_modified
-    // here is safe and makes Cmd+R actually re-fetch.
     let (etag, last_modified) = conditional_headers(&feed, force_refresh);
-    let network = match fetch_with_cache(FeedFetchWithCacheRequest {
-        url: feed.url.clone(),
-        request_id,
-        etag,
-        last_modified,
-        timeout: None,
-    })
-    .await
-    {
-        Ok(response) => response,
+    let download = async {
+        let permit = reserve_body_budget(
+            &ACTIVE_BODY_BUDGET,
+            ACTIVE_BODY_BUDGET_BYTES,
+            feed_body_hard_cap_bytes(),
+        )
+        .await?;
+        let network = fetch_with_cache(FeedFetchWithCacheRequest {
+            url: feed.url.clone(),
+            request_id,
+            etag,
+            last_modified,
+            timeout: None,
+        })
+        .await?;
+        Ok::<_, String>((network, permit))
+    };
+    let network = if let Some(receiver) = &mut cancellation {
+        tokio::select! {
+            biased;
+            _ = receiver.wait_for(|cancelled| *cancelled) => Err(feed_request_cancelled_error()),
+            result = download => result,
+        }
+    } else {
+        download.await
+    };
+
+    let stored = match network {
+        Ok((network, _permit)) => store_fetched_feed_content(db, &feed, network).await,
+        Err(error) => Err(error),
+    };
+    let stored = match stored {
+        Ok(stored) => stored,
         Err(error) => {
-            // A cycle cancel aborts in-flight requests; that is not a feed
-            // failure and must not push a healthy feed into backoff.
-            if classify_fetch_error(&error) {
-                record_feed_failure(db, &feed, &error).await?;
+            let error = if is_cycle_cancelled(cancellation.as_ref()) {
+                feed_request_cancelled_error()
+            } else {
+                error
+            };
+            if classify_fetch_error(&error) && !record_feed_failure(db, feed, cancellation).await? {
+                record(RobustnessCounter::FetchCancelledNotRecorded);
+                return Err(feed_request_cancelled_error());
             }
             return Err(error);
         }
     };
 
-    if network.not_modified || network.data.is_none() {
-        let feed_id = feed.id.clone();
-        let update = success_feed_update(network.etag.clone(), network.last_modified.clone(), None);
-        db.write(move |connection| update_feed(connection, &feed_id, update))
-            .await?;
-
-        return Ok(NativeFeedRefreshOutcome {
-            status: "not-modified".to_string(),
-            inserted_count: Some(0),
-        });
-    }
-
-    let raw_text = network
-        .data
-        .ok_or_else(|| "Feed fetch returned empty body.".to_string())?;
-
-    // Parsing runs on the blocking pool without the writer lock; only the
-    // inserts + feed update + count sync take the writer, as ONE transaction
-    // per feed. UI writes (mark read, star) never queue behind XML parsing or
-    // the whole cycle, and a failed store leaves no partial state.
-    let store_request = StoreParsedFeedRequest {
-        feed_id: feed.id.clone(),
-        feed_url: feed.url.clone(),
-        raw_text,
-        feed_title: Some(feed.title.clone()),
-        feed_favicon: feed.favicon.clone(),
-        feed_favicon_has_transparency: feed.favicon_has_transparency,
-        feed_favicon_bg_light: feed.favicon_bg_light.clone(),
-        feed_favicon_bg_dark: feed.favicon_bg_dark.clone(),
-        feed_image: feed.image.clone(),
-        etag: network.etag.clone(),
-        last_modified: network.last_modified.clone(),
-        last_fetched: Some(current_time_rfc3339()),
-        previous_update_frequency_score: Some(feed.update_frequency_score),
-    };
-    let stored = match store_parsed_feed_content(db, store_request).await {
-        Ok(response) => response,
-        Err(error) => {
-            record_feed_failure(db, &feed, &error).await?;
-            return Err(error);
-        }
-    };
-
     Ok(NativeFeedRefreshOutcome {
-        status: "changed".to_string(),
-        inserted_count: Some(stored.inserted_count),
+        not_modified: stored.not_modified,
+        inserted_count: stored.inserted_count,
+        article_count: stored.counts.map(|counts| counts.0),
+        unread_count: stored.counts.map(|counts| counts.1),
     })
 }
 
@@ -457,12 +507,12 @@ async fn refresh_single_feed_native(
 /// feed no longer exists.
 fn resolve_chunk_feeds<'a>(
     chunk: &'a [FeedPriorityEntry],
-    feeds_by_id: &HashMap<String, FeedRecord>,
-) -> Vec<(&'a FeedPriorityEntry, FeedRecord)> {
+    mut feeds_by_id: HashMap<String, FeedForExecution>,
+) -> Vec<(&'a FeedPriorityEntry, FeedForExecution)> {
     let resolved: Vec<_> = chunk
         .iter()
-        .filter_map(|entry| match feeds_by_id.get(&entry.entry.feed_id) {
-            Some(feed) => Some((entry, feed.clone())),
+        .filter_map(|entry| match feeds_by_id.remove(&entry.entry.feed_id) {
+            Some(feed) => Some((entry, feed)),
             None => {
                 eprintln!(
                     "[Scheduler] Skipping feed missing at execution time: {}",
@@ -492,90 +542,40 @@ fn classify_fetch_error(error: &str) -> bool {
 /// Fetch errors are `FeedCommandError` JSON; a `FEED_REQUEST_CANCELLED` code
 /// means the cycle was cancelled, not that the feed failed.
 fn should_record_feed_failure(error: &str) -> bool {
-    let code = serde_json::from_str::<serde_json::Value>(error)
-        .ok()
-        .and_then(|value| value.get("code")?.as_str().map(str::to_string));
-    code.as_deref() != Some("FEED_REQUEST_CANCELLED")
+    !is_feed_request_cancelled(error)
 }
 
-async fn record_feed_failure(db: &DbState, feed: &FeedRecord, error: &str) -> Result<(), String> {
-    let _ = error;
-    let feed_id = feed.id.clone();
-    let consecutive_failures = feed.consecutive_failures;
+async fn record_feed_failure(
+    db: &DbState,
+    feed: FeedForExecution,
+    cancellation: Option<watch::Receiver<bool>>,
+) -> Result<bool, String> {
     db.write(move |connection| {
-        update_feed(
-            connection,
-            &feed_id,
-            FeedUpdate {
-                consecutive_failures: Some(consecutive_failures + 1),
-                last_failed_fetch_at: Some(Some(current_time_rfc3339())),
-                title: None,
-                url: None,
-                created_at: None,
-                description: None,
-                last_fetched: None,
-                unread_count: None,
-                article_count: None,
-                tags: None,
-                favicon: None,
-                favicon_has_transparency: None,
-                favicon_dominant_color: None,
-                favicon_bg_light: None,
-                favicon_bg_dark: None,
-                favicon_fetch_failed: None,
-                emoji: None,
-                image: None,
-                categories: None,
-                language: None,
-                is_podcast: None,
-                podcast_metadata: None,
-                reader_mode_enabled: None,
-                etag: None,
-                last_modified_header: None,
-                sort_order: None,
-                update_frequency_score: None,
-                last_favicon_refresh: None,
-            },
-        )
+        if is_cycle_cancelled(cancellation.as_ref()) {
+            return Ok(false);
+        }
+        with_savepoint(connection, "record_feed_failure", |connection| {
+            connection
+                .execute(
+                    "UPDATE feeds
+                 SET consecutive_failures = COALESCE(consecutive_failures, 0) + 1,
+                     last_failed_fetch_at = ?1
+                 WHERE id = ?2 AND url = ?3 AND last_fetched IS ?4
+                   AND last_failed_fetch_at IS ?5 AND COALESCE(consecutive_failures, 0) = ?6",
+                    rusqlite::params![
+                        current_time_rfc3339(),
+                        feed.id,
+                        feed.url,
+                        feed.last_fetched,
+                        feed.last_failed_fetch_at,
+                        feed.consecutive_failures,
+                    ],
+                )
+                .map_err(|error| format!("Failed to record feed refresh failure: {error}"))?;
+            Ok(true)
+        })
     })
     .await
-}
-
-fn success_feed_update(
-    etag: Option<String>,
-    last_modified: Option<String>,
-    update_frequency_score: Option<f64>,
-) -> FeedUpdate {
-    FeedUpdate {
-        last_fetched: Some(Some(current_time_rfc3339())),
-        last_failed_fetch_at: Some(None),
-        consecutive_failures: Some(0),
-        etag: etag.map(Some),
-        last_modified_header: last_modified.map(Some),
-        update_frequency_score,
-        title: None,
-        url: None,
-        created_at: None,
-        description: None,
-        unread_count: None,
-        article_count: None,
-        tags: None,
-        favicon: None,
-        favicon_has_transparency: None,
-        favicon_dominant_color: None,
-        favicon_bg_light: None,
-        favicon_bg_dark: None,
-        favicon_fetch_failed: None,
-        emoji: None,
-        image: None,
-        categories: None,
-        language: None,
-        is_podcast: None,
-        podcast_metadata: None,
-        reader_mode_enabled: None,
-        sort_order: None,
-        last_favicon_refresh: None,
-    }
 }
 
 fn current_time_ms() -> i64 {
@@ -589,7 +589,10 @@ fn current_time_rfc3339() -> String {
 /// Selects conditional GET headers for a native feed fetch. A forced refresh
 /// strips `etag` / `last_modified` so the server returns 200 with a full body
 /// instead of a 304 Not Modified.
-fn conditional_headers(feed: &FeedRecord, force_refresh: bool) -> (Option<String>, Option<String>) {
+fn conditional_headers(
+    feed: &FeedForExecution,
+    force_refresh: bool,
+) -> (Option<String>, Option<String>) {
     if force_refresh {
         (None, None)
     } else {
@@ -600,39 +603,22 @@ fn conditional_headers(feed: &FeedRecord, force_refresh: bool) -> (Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{FeedRecord, SchedulerFeedRow};
+    use crate::db::SchedulerFeedRow;
 
-    fn feed_with_headers(etag: Option<&str>, last_modified: Option<&str>) -> FeedRecord {
-        FeedRecord {
+    fn feed_with_headers(etag: Option<&str>, last_modified: Option<&str>) -> FeedForExecution {
+        FeedForExecution {
             id: "feed-1".to_string(),
             title: "Test".to_string(),
             url: "https://example.com/feed.xml".to_string(),
-            created_at: "2026-06-30T00:00:00Z".to_string(),
-            description: None,
             last_fetched: None,
             last_failed_fetch_at: None,
             unread_count: 0,
             article_count: 0,
-            tags: Vec::new(),
-            favicon: None,
-            favicon_has_transparency: None,
-            favicon_dominant_color: None,
-            favicon_bg_light: None,
-            favicon_bg_dark: None,
-            favicon_fetch_failed: false,
-            emoji: None,
-            image: None,
-            categories: Vec::new(),
-            language: None,
-            is_podcast: false,
-            podcast_metadata: None,
-            reader_mode_enabled: false,
             etag: etag.map(str::to_string),
             last_modified_header: last_modified.map(str::to_string),
-            sort_order: 0,
+            last_body_hash: None,
             update_frequency_score: 0.0,
             consecutive_failures: 0,
-            last_favicon_refresh: None,
         }
     }
 
@@ -643,6 +629,179 @@ mod tests {
             99usize.clamp(1, MAX_NATIVE_CYCLE_CONCURRENCY),
             MAX_NATIVE_CYCLE_CONCURRENCY
         );
+    }
+
+    #[test]
+    fn execution_lookup_never_reads_favicon_or_image_columns() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use rusqlite::Connection;
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&mut connection).unwrap();
+        connection.execute_batch(
+            "INSERT INTO feeds (id, title, url, created_at, favicon, image, last_body_hash, article_count, unread_count)
+             VALUES ('feed', 'Feed', 'https://example.com/rss', '2026-01-01',
+                     zeroblob(2000000), zeroblob(2000000), 'v1:seed', 5, 2);",
+        ).unwrap();
+        connection
+            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "feeds",
+                    column_name: "favicon" | "image",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+
+        let feeds =
+            get_feeds_for_execution_by_ids(&connection, &["feed".into(), "gone".into()]).unwrap();
+        assert_eq!(feeds.len(), 1);
+        let feed = &feeds["feed"];
+        assert_eq!((feed.article_count, feed.unread_count), (5, 2));
+        assert_eq!(feed.last_body_hash.as_deref(), Some("v1:seed"));
+    }
+
+    #[test]
+    fn progress_and_cycle_result_serialize_committed_counts() {
+        let result = result_for_feed(
+            "feed",
+            Ok(NativeFeedRefreshOutcome {
+                not_modified: false,
+                inserted_count: 2,
+                article_count: Some(5),
+                unread_count: Some(0),
+            }),
+        );
+        let foreground = serde_json::to_value(SchedulerNativeCycleFeedPayload {
+            feed: &result,
+            cycle_id: Some("fg-1".into()),
+            request_id: Some("fg-1:feed".into()),
+        })
+        .unwrap();
+        let background = serde_json::to_value(SchedulerNativeCycleFeedBatchPayload {
+            feeds: vec![result.clone()],
+            cycle_id: Some("native-1"),
+        })
+        .unwrap();
+        for payload in [
+            &foreground,
+            &background["feeds"][0],
+            &serde_json::to_value(result).unwrap(),
+        ] {
+            assert_eq!(payload["articleCount"], 5);
+            assert_eq!(payload["unreadCount"], 0);
+            assert_eq!(payload["insertedCount"], 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_does_not_touch_feed_backoff() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&mut connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO feeds (id, title, url, created_at, consecutive_failures)
+             VALUES ('feed-1', 'Feed', 'invalid URL', '2026-01-01', 2);",
+            )
+            .unwrap();
+        let feeds = get_feeds_for_execution_by_ids(&connection, &["feed-1".into()]).unwrap();
+        let db = DbState::for_tests(connection);
+        let (_cancel, cancellation) = watch::channel(true);
+
+        let result = refresh_single_feed_native(
+            &db,
+            feeds["feed-1"].clone(),
+            false,
+            None,
+            Some(cancellation),
+        )
+        .await;
+        let error = result.err().expect("cancelled before download");
+        assert_eq!(result_for_feed("feed-1", Err(error)).status, "cancelled");
+        db.with_writer(|connection| {
+            let backoff: (i64, Option<String>) = connection.query_row(
+                "SELECT consecutive_failures, last_failed_fetch_at FROM feeds WHERE id = 'feed-1'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(backoff, (2, None));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn foreground_requests_keep_immediate_progress() {
+        let request = |cycle_id, background| {
+            serde_json::from_value(serde_json::json!({
+                "cycleId": cycle_id, "background": background, "boosts": [],
+            }))
+            .unwrap()
+        };
+        assert!(!is_background_cycle(&request(Some("fg-1"), true)));
+        assert!(!is_background_cycle(&request(None, false)));
+        assert!(is_background_cycle(&request(Some("native-1"), true)));
+    }
+
+    #[tokio::test]
+    async fn background_progress_coalesces_many_feeds_and_flushes_the_tail() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        for index in 0..PROGRESS_BATCH_SIZE * 2 + 1 {
+            sender
+                .send(result_for_feed(
+                    &index.to_string(),
+                    Err(feed_request_cancelled_error()),
+                ))
+                .unwrap();
+        }
+        drop(sender);
+        let mut batches = Vec::new();
+        batch_background_progress(receiver, |feeds| batches.push(feeds)).await;
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![PROGRESS_BATCH_SIZE, PROGRESS_BATCH_SIZE, 1]
+        );
+        assert!(batches
+            .iter()
+            .flatten()
+            .all(|feed| feed.status == "cancelled"));
+    }
+
+    #[tokio::test]
+    async fn background_progress_flushes_without_waiting_for_the_cycle_end() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (emit, mut emitted) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(batch_background_progress(receiver, move |feeds| {
+            emit.send(feeds).unwrap();
+        }));
+        sender
+            .send(result_for_feed("fast", Err("network down".into())))
+            .unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(2), emitted.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch[0].feed_id, "fast");
+        drop(sender);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_budget_reservation_gets_an_exclusive_turn_after_other_bodies() {
+        let budget = Semaphore::new(4);
+        let first = reserve_body_budget(&budget, 4, 1).await.unwrap();
+        let large = reserve_body_budget(&budget, 4, 6);
+        tokio::pin!(large);
+        tokio::select! {
+            biased;
+            _ = &mut large => panic!("large body must wait for available permits"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(first);
+        let _exclusive = tokio::time::timeout(Duration::from_secs(1), large)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
     }
 
     #[test]
@@ -755,7 +914,7 @@ mod tests {
             feeds_by_id.insert(id.to_string(), feed);
         }
 
-        let resolved = resolve_chunk_feeds(&chunk, &feeds_by_id);
+        let resolved = resolve_chunk_feeds(&chunk, feeds_by_id);
         let ids: Vec<_> = resolved
             .iter()
             .map(|(entry, feed)| (entry.entry.feed_id.as_str(), feed.id.as_str()))
@@ -775,7 +934,7 @@ mod tests {
         feeds_by_id.insert("feed-1".to_string(), feed_with_headers(None, None));
 
         let before = snapshot().chunk_feeds_skipped_missing;
-        let resolved = resolve_chunk_feeds(&chunk, &feeds_by_id);
+        let resolved = resolve_chunk_feeds(&chunk, feeds_by_id);
         let after = snapshot().chunk_feeds_skipped_missing;
         assert_eq!(resolved.len(), 1);
         assert!(

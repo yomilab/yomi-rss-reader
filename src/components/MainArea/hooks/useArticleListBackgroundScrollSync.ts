@@ -47,7 +47,7 @@ export const useArticleListBackgroundScrollSync = ({
       return;
     }
 
-    requestAnimationFrame(() => {
+    const frameId = requestAnimationFrame(() => {
       const currentListElement = articleListItemsRef.current;
       if (!currentListElement) {
         return;
@@ -75,6 +75,7 @@ export const useArticleListBackgroundScrollSync = ({
       }
       setHasListScrollOffset((currentListElement.scrollTop ?? 0) > 0);
     });
+    return () => cancelAnimationFrame(frameId);
   }, [
     articleListItemsRef,
     ensureHashInView,

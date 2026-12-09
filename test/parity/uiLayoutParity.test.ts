@@ -7,14 +7,7 @@ import {
   type FontFamilySettings,
   type ReadingLayoutSettings,
 } from "@/services/settings/styleVariables";
-
-function resolveRendererWindowType(search: string): "main" | "settings" | "article" | "update" {
-  const windowType = new URLSearchParams(search).get("window");
-  if (windowType === "settings" || windowType === "article" || windowType === "update") {
-    return windowType;
-  }
-  return "main";
-}
+import { getRendererWindowType } from "@/utils/rendererWindow";
 
 describe("UI layout parity (21b)", () => {
   beforeEach(() => {
@@ -25,12 +18,21 @@ describe("UI layout parity (21b)", () => {
     document.documentElement.style.cssText = "";
   });
 
-  it("maps renderer window query params to desktop window branches", () => {
-    expect(resolveRendererWindowType("")).toBe("main");
-    expect(resolveRendererWindowType("?window=settings")).toBe("settings");
-    expect(resolveRendererWindowType("?window=article")).toBe("article");
-    expect(resolveRendererWindowType("?window=update")).toBe("update");
-    expect(resolveRendererWindowType("?window=article&foo=1")).toBe("article");
+  it.each([
+    ["", "main"],
+    ["?window=settings", "settings"],
+    ["?window=manage-feeds", "manage-feeds"],
+    ["?window=article", "article"],
+    ["?window=update", "update"],
+    ["?window=article&foo=1", "article"],
+  ])("maps %s to the %s renderer route", (search, route) => {
+    const originalUrl = window.location.href;
+    try {
+      window.history.replaceState({}, "", `/${search}`);
+      expect(getRendererWindowType()).toBe(route);
+    } finally {
+      window.history.replaceState({}, "", originalUrl);
+    }
   });
 
   it("applies reading layout CSS variables to the document root", () => {
@@ -110,7 +112,7 @@ describe("UI layout parity (21b)", () => {
 
   it("keeps Classic list solid and the embedded reader opaque over the deck", () => {
     const classicCss = readFileSync(join(process.cwd(), "src/styles/ui-theme-classic.css"), "utf8");
-    const baseCss = readFileSync(join(process.cwd(), "src/styles/base.css"), "utf8");
+    const appCss = readFileSync(join(process.cwd(), "src/styles/app.css"), "utf8");
     const articleViewCss = readFileSync(
       join(process.cwd(), "src/components/MainArea/ArticleView.css"),
       "utf8",
@@ -123,8 +125,8 @@ describe("UI layout parity (21b)", () => {
     expect(classicCss).not.toContain("var(--app-surface-fill-alpha)");
     expect(classicCss).not.toContain("var(--app-reader-fill-alpha)");
 
-    expect(baseCss).toContain(".app-container.article-view-active .article-view-embedded");
-    expect(baseCss).toContain("var(--theme-article-view-solid-bg)");
+    expect(appCss).toContain(".app-container.article-view-active .article-view-embedded");
+    expect(appCss).toContain("var(--theme-article-view-solid-bg)");
 
     expect(articleViewCss).toContain(".article-view:not(.article-view-embedded)");
     expect(articleViewCss).toContain(
@@ -136,7 +138,7 @@ describe("UI layout parity (21b)", () => {
 
   it("settings content pane tokens follow data-theme light and dark", () => {
     const settingsCss = readFileSync(
-      join(process.cwd(), "src/components/SettingsWindow/SettingsWindow.css"),
+      join(process.cwd(), "src/components/SettingsWindow/SecondaryWindowChrome.css"),
       "utf8",
     );
 

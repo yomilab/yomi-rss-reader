@@ -1,5 +1,5 @@
 import React from 'react';
-import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
+import { KeyboardArrowDown as KeyboardArrowDownIcon } from '@/components/common/Icons';
 import './SectionTitle.css';
 
 export type SidebarSectionId = 'library' | 'stations';

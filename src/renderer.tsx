@@ -1,37 +1,25 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { App } from "./App";
-import { FeedE2eCollectionHost } from "./hooks/FeedE2eCollectionHost";
-import { ArticleWindow } from "./components/ArticleWindow/ArticleWindow";
-import { UpdateWindow } from "./components/UpdateWindow/UpdateWindow";
-import { SettingsWindow } from "./components/SettingsWindow/SettingsWindow";
-import { ManageFeedsWindow } from "./components/ManageFeedsWindow/ManageFeedsWindow";
-import { AppMenuBar } from "./components/AppMenuBar/AppMenuBar";
-import { TrafficLights } from "./components/TrafficLights/TrafficLights";
-import { FeedProvider } from "./contexts/FeedContext";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import { logger } from "./services/logger";
 import { applyFontFamiliesToRoot, applyReadingLayoutToRoot, applySurfaceFillOpacityToRoot } from "./services/settings/styleVariables";
 import { SETTINGS_STORAGE_KEYS } from "./services/settings/storageModel";
-import { DEFAULT_SETTINGS } from "./services/settings/types";
+import { DEFAULT_SETTINGS, type UserSettings } from "./services/settings/types";
 import {
   normalizeReaderTheme,
   resolveActiveReaderTheme,
   resolveThemedFontFamilies,
   resolveThemedReadingLayout,
 } from "./services/settings/readerThemes";
-import { keybindingService } from "./services/shortcuts/shortcutService";
+import { isCloseOnEscapeShortcut, isWindowCloseShortcut, keybindingService } from "./services/shortcuts/shortcutService";
 import { savedArticlesSyncBridge } from "./services/saved/sync/savedArticlesSyncBridge";
 import { initializeAppSettings } from "./services/settings/nativeSettingsSync";
-import { listen } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
+import { resolveE2eConfig } from "@/services/e2e/e2eHarness";
 import { installKijiDesktopApi } from "./services/tauri/kijiDesktopApi";
-import { createDeferredUnsubscribe } from "./services/tauri/tauriEventSubscription";
 import { installInteractionFreezeWatchdog } from "./services/performance/interactionFreezeWatchdog";
-import { isInAppMenuBarOs, readDocumentOs } from "./services/ui/appMenuModel";
+import { readDocumentOs } from "./services/ui/appMenuModel";
 import { installWindowDragRegions } from "./services/ui/windowChromeDragRegion";
-import type { Article } from "./types/article";
 import { getRendererWindowType, type RendererWindowType } from "./utils/rendererWindow";
 import "./styles/google-sans.css";
 import "./styles/golos-text.css";
@@ -43,26 +31,34 @@ import "./styles/view.css";
 import "./styles/ui-theme-classic.css";
 import "./styles/reader-themes.css";
 
-function initializeVisualSettings(): void {
+const windowRoutes = {
+  main: () => import("./windows/MainRoute"),
+  settings: () => import("./windows/SettingsRoute"),
+  "manage-feeds": () => import("./windows/ManageFeedsRoute"),
+  article: () => import("./windows/ArticleRoute"),
+  update: () => import("./windows/UpdateRoute"),
+} satisfies Record<RendererWindowType, () => Promise<{ default: React.ComponentType<{ settings?: UserSettings }> }>>;
+
+function initializeVisualSettings(windowType: RendererWindowType, snapshot?: UserSettings): void {
   try {
-    const settingsJson =
+    const settingsJson = snapshot ? null : (
       localStorage.getItem(SETTINGS_STORAGE_KEYS.renderer)
-      ?? localStorage.getItem(SETTINGS_STORAGE_KEYS.legacy);
-    if (!settingsJson) {
+      ?? localStorage.getItem(SETTINGS_STORAGE_KEYS.legacy)
+    );
+    if (!snapshot && !settingsJson) {
       return;
     }
 
-    const settings = JSON.parse(settingsJson) as {
+    const settings: {
       fontFamilies?: Parameters<typeof applyFontFamiliesToRoot>[0];
       readingLayout?: Parameters<typeof applyReadingLayoutToRoot>[0];
       surfaceFillOpacity?: number;
       readerTheme?: unknown;
       readerThemes?: unknown;
-    };
+    } = snapshot ?? JSON.parse(settingsJson ?? '{}');
 
     // Same theme resolution as ThemeProvider, so its later apply changes nothing
     // (no font swap or article re-layout once React mounts).
-    const windowType = getRendererWindowType();
     const readerTheme = windowType === "main" || windowType === "article"
       ? resolveActiveReaderTheme(normalizeReaderTheme(settings.readerTheme, settings.readerThemes))
       : undefined;
@@ -96,7 +92,7 @@ function installWindowCloseShortcut(windowType: RendererWindowType): void {
     capture: true,
     priority: 1000,
     handler: (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "w") {
+      if (!isWindowCloseShortcut(event)) {
         return;
       }
 
@@ -105,177 +101,60 @@ function installWindowCloseShortcut(windowType: RendererWindowType): void {
       void getCurrentWindow().close();
     },
   });
-}
 
-const ARTICLE_WINDOW_OPEN_EVENT = "article-window:open";
-
-function ArticleWindowBranch() {
-  const [article, setArticle] = React.useState<Article | null>(null);
-  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    let mounted = true;
-
-    const loadArticlePayload = () => {
-      setErrorMessage(null);
-      void window.kijiAPI?.getArticleWindowData()
-        .then((payload) => {
-          if (mounted) {
-            setArticle(payload);
-          }
-        })
-        .catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error);
-          logger.error("Renderer", "Failed to load article window payload", { error: message });
-          if (mounted) {
-            setArticle(null);
-            setErrorMessage(message);
-          }
-        });
-    };
-
-    loadArticlePayload();
-    const removeOpenListener = createDeferredUnsubscribe(
-      listen(ARTICLE_WINDOW_OPEN_EVENT, () => {
-        loadArticlePayload();
-      }),
-    );
-
-    return () => {
-      mounted = false;
-      removeOpenListener();
-    };
-  }, []);
-
-  if (errorMessage) {
-    return (
-      <main className="tauri-window-placeholder">
-        <h1>Failed to load article</h1>
-        <p>{errorMessage}</p>
-      </main>
-    );
+  if (windowType === "article" || windowType === "update") {
+    keybindingService.register({
+      type: "keydown",
+      handler: (event) => {
+        if (!event.defaultPrevented && isCloseOnEscapeShortcut(event)) {
+          void getCurrentWindow().close();
+        }
+      },
+    });
   }
-
-  if (!article) {
-    return (
-      <main className="tauri-window-placeholder">
-        <h1>Loading article</h1>
-        <p>Fetching article data…</p>
-      </main>
-    );
-  }
-
-  return <ArticleWindow article={article} />;
-}
-
-function renderWindow(windowType: RendererWindowType): React.ReactElement {
-  const showInAppMenuBar = windowType === "main" && isInAppMenuBarOs(readDocumentOs());
-
-  if (windowType === "settings") {
-    return (
-      <React.StrictMode>
-        <ThemeProvider>
-          <TrafficLights />
-          <SettingsWindow />
-        </ThemeProvider>
-      </React.StrictMode>
-    );
-  }
-
-  if (windowType === "manage-feeds") {
-    return (
-      <React.StrictMode>
-        <ThemeProvider>
-          <TrafficLights />
-          <ManageFeedsWindow />
-        </ThemeProvider>
-      </React.StrictMode>
-    );
-  }
-
-  if (windowType === "article") {
-    return (
-      <React.StrictMode>
-        <ThemeProvider>
-          <TrafficLights />
-          <ArticleWindowBranch />
-        </ThemeProvider>
-      </React.StrictMode>
-    );
-  }
-
-  if (windowType === "update") {
-    return (
-      <React.StrictMode>
-        <ThemeProvider>
-          <TrafficLights />
-          <UpdateWindow />
-        </ThemeProvider>
-      </React.StrictMode>
-    );
-  }
-
-  return (
-    <React.StrictMode>
-      <ThemeProvider>
-        <FeedProvider>
-          <FeedE2eCollectionHost />
-          <div className={`app-window-shell ${showInAppMenuBar ? "has-app-menu-bar" : ""}`}>
-            {showInAppMenuBar ? <AppMenuBar /> : null}
-            <div className="app-window-body">
-              <TrafficLights hideOnInAppMenuBarOs />
-              <App />
-            </div>
-          </div>
-        </FeedProvider>
-      </ThemeProvider>
-    </React.StrictMode>
-  );
 }
 
 async function bootstrapRenderer(): Promise<void> {
   const windowType = getRendererWindowType();
   installKijiDesktopApi();
   installWindowDragRegions(readDocumentOs());
+  installWindowCloseShortcut(windowType);
   logger.info("Renderer", "Renderer bootstrap starting", { windowType });
 
-  try {
-    const e2eConfig = await invoke<{
-      dir: string;
-      feedUrl: string;
-      feedId: string;
-      schedulerIntervalMs: number;
-    } | null>("e2e_get_config");
-    if (e2eConfig) {
-      (globalThis as Record<string, unknown>).__KIJI_E2E__ = e2eConfig;
-      logger.info("Renderer", "E2E harness config loaded", { feedId: e2eConfig.feedId });
-    }
-  } catch {
-    // Harness inactive outside e2e runs.
-  }
-
-  // Saved window bounds are applied natively in the Tauri setup hook before
-  // this webview loads, so the renderer does not re-apply them here.
-  try {
-    await initializeAppSettings();
-  } catch (error: unknown) {
-    logger.error("Renderer", "Failed to initialize app settings on bootstrap", { error });
+  // The native setup hook restores bounds before the webview loads. Route
+  // assets, renderer settings and the harness handshake can load independently.
+  const [{ default: WindowRoute }, settings, e2eConfig] = await Promise.all([
+    windowRoutes[windowType](),
+    initializeAppSettings().catch((error: unknown): undefined => {
+      logger.error("Renderer", "Failed to initialize app settings on bootstrap", { error });
+      return undefined;
+    }),
+    resolveE2eConfig(),
+  ]);
+  if (e2eConfig) {
+    logger.info("Renderer", "E2E harness config loaded", { feedId: e2eConfig.feedId });
   }
 
   savedArticlesSyncBridge.start();
-  installWindowCloseShortcut(windowType);
-  logger.installConsoleCapture(windowType === "main" ? "renderer" : "renderer");
+  logger.installConsoleCapture("renderer");
   logger.installGlobalErrorHandlers("renderer");
-  installInteractionFreezeWatchdog(windowType ?? "main");
-  initializeVisualSettings();
+  installInteractionFreezeWatchdog(windowType);
+  initializeVisualSettings(windowType, settings);
 
   const container = document.getElementById("root");
   if (!container) {
-    logger.error("Renderer", "Root element not found");
     throw new Error("Root element not found");
   }
 
-  createRoot(container).render(renderWindow(windowType));
+  createRoot(container).render(
+    <React.StrictMode>
+      <ThemeProvider initialSettings={settings}>
+        <WindowRoute settings={settings} />
+      </ThemeProvider>
+    </React.StrictMode>,
+  );
 }
 
-void bootstrapRenderer();
+void bootstrapRenderer().catch((error: unknown) => {
+  logger.error("Renderer", "Renderer bootstrap failed", { error });
+});

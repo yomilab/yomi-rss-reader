@@ -1,10 +1,14 @@
-import { act, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, type UserSettings } from "@/services/settings";
 import { FontStack } from "@/services/settings/fontFamilies";
 import { findReaderTheme } from "@/services/settings/readerThemes";
 
-const getSettings = vi.fn<() => Promise<UserSettings>>();
+const { getSettings, setFontFamilies, setReadingLayout } = vi.hoisted(() => ({
+  getSettings: vi.fn<() => Promise<UserSettings>>(),
+  setFontFamilies: vi.fn(),
+  setReadingLayout: vi.fn(),
+}));
 
 vi.mock("@/services/settings", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/services/settings")>();
@@ -13,6 +17,8 @@ vi.mock("@/services/settings", async (importOriginal) => {
     settingsManager: {
       getSettings: () => getSettings(),
       setTheme: vi.fn().mockResolvedValue(undefined),
+      setFontFamilies,
+      setReadingLayout,
     },
   };
 });
@@ -25,7 +31,7 @@ vi.mock("@/utils/googleFonts", () => ({
   loadFontsFromFamilyString: vi.fn().mockResolvedValue(undefined),
 }));
 
-const { ThemeProvider } = await import("@/contexts/ThemeContext");
+const { ThemeProvider, useTheme } = await import("@/contexts/ThemeContext");
 const { loadFontsFromFamilyString } = await import("@/utils/googleFonts");
 
 const root = document.documentElement;
@@ -46,11 +52,22 @@ describe("ThemeProvider reader themes", () => {
   });
 
   afterEach(() => {
+    cleanup();
     root.removeAttribute("data-reader-theme");
     root.removeAttribute("data-reader-scheme");
     root.removeAttribute("data-theme");
     root.style.cssText = "";
     setWindowType(null);
+  });
+
+  it("applies the initialized settings snapshot without another settings read", async () => {
+    getSettings.mockClear();
+    render(<ThemeProvider initialSettings={settingsWith({ theme: "dark" })}><div /></ThemeProvider>);
+
+    expect(root.getAttribute("data-theme")).toBe("dark");
+    expect(root.getAttribute("data-reader-theme")).toBe("sepia");
+    await waitFor(() => expect(root.style.getPropertyValue("--font-family-article-content")).toBe(sepia.bodyFont));
+    expect(getSettings).not.toHaveBeenCalled();
   });
 
   it("applies the theme's light version, its fonts, and its reading rhythm in light mode", async () => {
@@ -94,6 +111,60 @@ describe("ThemeProvider reader themes", () => {
       .toBe(DEFAULT_SETTINGS.fontFamilies.articleContentFont));
     expect(root.hasAttribute("data-reader-theme")).toBe(false);
     expect(root.hasAttribute("data-reader-scheme")).toBe(false);
+  });
+
+  it("keeps the public theme value stable on equivalent settings updates and skips no-op writes", async () => {
+    let notifySettingsChanged!: () => Promise<void>;
+    Reflect.set(window, "kijiAPI", {
+      onSettingsChanged: (callback: () => Promise<void>) => {
+        notifySettingsChanged = callback;
+        return () => undefined;
+      },
+    });
+    const settings = settingsWith({});
+    getSettings.mockImplementation(async () => ({
+      ...settings,
+      fontFamilies: { ...settings.fontFamilies },
+      readingLayout: { ...settings.readingLayout },
+    }));
+    const capture = vi.fn();
+    function Probe() {
+      capture(useTheme());
+      return null;
+    }
+    const { unmount } = render(<ThemeProvider><Probe /></ThemeProvider>);
+    try {
+      await waitFor(() => expect(root.getAttribute("data-reader-theme")).toBe("sepia"));
+      const value = capture.mock.calls.at(-1)![0] as ReturnType<typeof useTheme>;
+      capture.mockClear();
+      await act(async () => { await notifySettingsChanged(); });
+      expect(capture).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await value.updateFontFamilies({ uiFont: value.fontFamilies.uiFont });
+        await value.updateReadingLayout({ fontSize: value.readingLayout.fontSize });
+      });
+      expect(setFontFamilies).not.toHaveBeenCalled();
+      expect(setReadingLayout).not.toHaveBeenCalled();
+      expect(capture).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      Reflect.deleteProperty(window, "kijiAPI");
+    }
+  });
+
+  it("updates the root animation visibility flag and removes the listener on teardown", () => {
+    getSettings.mockResolvedValue(settingsWith({}));
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const { unmount } = render(<ThemeProvider><div /></ThemeProvider>);
+    expect(root.dataset.windowHidden).toBe("false");
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(root.dataset.windowHidden).toBe("true");
+    unmount();
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(root.dataset.windowHidden).toBeUndefined();
+    hidden.mockRestore();
   });
 
   it("does not theme the Settings window", async () => {

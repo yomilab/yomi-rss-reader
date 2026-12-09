@@ -1,6 +1,6 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { tauriClient } from '@/lib/tauriClient';
-import { parseStructuredCommandError } from '@/lib/tauriClient/commandError';
+import type { SchedulerNativeCycleFeedPayload } from '@/lib/tauriClient/contracts';
 import * as articleStore from '@/stores/articleStore';
 import * as feedStore from '@/stores/feedStore';
 import { feedRefreshActivity } from '@/services/feeds/feedRefreshActivity';
@@ -19,10 +19,12 @@ import { createSchedulerRunPlan } from './schedulerRunPlan';
 import { getSchedulerConcurrency, setSchedulerRuntimeUiState } from './schedulerConcurrency';
 import type { SchedulerCycleScope } from './feedSchedulerServiceTypes';
 import {
-  collectFeedIdsNeedingCountSync,
+  getCommittedFeedCounts,
+  isFeedRefreshCancelled,
   isNativeFeedIngestionEnabled,
+  isNativeFeedResultCancelled,
 } from './nativeSchedulerCycle';
-import { runNativeFeedRefresh, type NativeFeedRefreshResult } from './nativeFeedRefresh';
+import { runNativeFeedRefresh } from './nativeFeedRefresh';
 import {
   mergePendingCycleReason,
   overdueCycleMs,
@@ -57,12 +59,8 @@ const SLEEP_GAP_DETECT_MS = 120_000;
 const STATION_SELECTION_PAUSE_MAX_MS = 10 * 60 * 1_000;
 const STARTUP_CYCLE_IDLE_FALLBACK_MS = 30_000;
 const BOOST_TTL_MS = 5 * 60_000;
-// Long native cycles (post-import boosts over hundreds of feeds) commit
-// inserts per feed in Rust but only report them in one batch at cycle end —
-// the visible station and sidebar counts would stay empty for the whole
-// cycle (a 557-feed import cycle measured ~3 minutes). Re-publish committed
-// inserts in bounded windows so the list fills progressively; the cycle-end
-// publish stays as the idempotent final flush.
+// Bound visible list updates during long cycles. Flush the remaining inserts
+// when the execution response arrives.
 const NATIVE_CYCLE_PROGRESS_PUBLISH_INTERVAL_MS = 2_000;
 
 const MODE_INTERVAL_MS: Record<Exclude<BackgroundUpdateMode, 'on-launch' | 'never'>, number> = {
@@ -181,11 +179,7 @@ class FeedSchedulerService {
 
       this.mode = settings.backgroundUpdate ?? 'every-15m';
       this.deferStartupCycleUntilInteraction = getE2eConfig() === null && !import.meta.env.VITEST;
-      if (this.mode === 'never' || this.mode === 'on-launch') {
-        this.clearSleepGapHeartbeat();
-      } else {
-        this.ensureSleepGapHeartbeat();
-      }
+      this.updateSleepGapHeartbeat();
       await this.ensureNativeTickListener(lifecycleId);
       await this.ensureSystemPowerListener(lifecycleId);
       this.registerNativeWakeHandlers();
@@ -435,6 +429,7 @@ class FeedSchedulerService {
     }
 
     this.mode = mode;
+    this.updateSleepGapHeartbeat();
     this.invalidateActiveCycle();
     void this.cancelActiveNativeCycle();
     this.clearAbort();
@@ -588,10 +583,13 @@ class FeedSchedulerService {
    * freeze during sleep, so a beat whose delta far exceeds the interval means
    * the machine slept; native sleep/resume events are not reliably delivered
    * (observed in production logs), so this is the fallback trigger for the
-   * resume catch-up path. Single interval per scheduler session; cleared on
-   * `stop()`.
+   * resume catch-up path. Only interval refresh modes need this fallback.
    */
-  private ensureSleepGapHeartbeat(): void {
+  private updateSleepGapHeartbeat(): void {
+    if (this.mode === 'never' || this.mode === 'on-launch') {
+      this.clearSleepGapHeartbeat();
+      return;
+    }
     if (this.sleepGapHeartbeatTimer !== null) {
       return;
     }
@@ -1541,19 +1539,16 @@ class FeedSchedulerService {
         activityKind: 'background',
         cycleId: nativeCycleKey,
         onFeedComplete: (payload) => {
-          if (cycleId === this.activeCycleId) {
-            this.activeCycleSettledFeedIds.add(payload.feedId);
-          }
-          if (!payload.error) {
-            progressPublisher.noteFeedInserted(payload.feedId, payload.insertedCount);
+          if (!this.isCurrentLifecycle(lifecycleId) || isNativeFeedResultCancelled(payload)) {
             return;
           }
-
-          this.emit({
-            type: 'feed-failed',
-            feedId: payload.feedId,
-            error: payload.error,
-          });
+          this.activeCycleSettledFeedIds.add(payload.feedId);
+          this.reconcileInterruptedFeed(payload.feedId);
+          if (!payload.error) {
+            progressPublisher.noteFeedResult(payload);
+            return;
+          }
+          this.emit({ type: 'feed-failed', feedId: payload.feedId, error: payload.error });
         },
       });
 
@@ -1564,15 +1559,14 @@ class FeedSchedulerService {
       if (result.feedResults.length > 0) {
         invalidateFeedMetadataCache();
       }
+      for (const feed of result.feedResults) {
+        progressPublisher.noteFeedResult(feed);
+      }
+      await progressPublisher.flush();
 
-      // The native IPC has no cancellation channel, so a superseded cycle
-      // still ran to completion in Rust and committed per-feed inserts and
-      // ETags. Publish those committed results instead of dropping them —
-      // otherwise the next cycle sees all-304, emits nothing, and the visible
-      // list stays stale even though rows already exist in SQLite (observed
-      // as the post-import skeleton timing out onto an empty list).
+      // A superseded cycle may still have committed articles during its drain.
+      // Publish those above so an unchanged follow-up can leave the list current.
       if (signal.aborted || cycleId !== this.activeCycleId) {
-        await this.publishCommittedCycleResults(result, cycleId);
         logger.info('Scheduler', 'Published committed results from superseded native refresh cycle', {
           cycleId,
           activeCycleId: this.activeCycleId,
@@ -1582,20 +1576,17 @@ class FeedSchedulerService {
         return;
       }
 
-      await this.publishCommittedCycleResults(result, cycleId);
-
       const changedFeeds = result.feedResults.filter((feed) => feed.status === 'changed').length;
       const notModifiedFeeds = result.feedResults.filter((feed) => feed.status === 'not-modified').length;
-      const failedFeeds = result.feedResults.filter((feed) => feed.status === 'failed').length;
-      const cancelledFeeds = result.feedResults.filter((feed) => (
-        feed.error !== undefined
-        && parseStructuredCommandError(feed.error)?.code === 'FEED_REQUEST_CANCELLED'
+      const failedFeeds = result.feedResults.filter((feed) => (
+        feed.status === 'failed' && !isNativeFeedResultCancelled(feed)
       )).length;
+      const cancelledFeeds = result.feedResults.filter(isNativeFeedResultCancelled).length;
       this.noteCycleFetchOutcome({
         changedFeeds,
         notModifiedFeeds,
         failedFeeds,
-        executedFeedCount: result.feedResults.length,
+        executedFeedCount: result.feedResults.length - cancelledFeeds,
       }, isFullLibraryScope(scope));
 
       logger.info('Scheduler', 'Native background refresh cycle stats', {
@@ -1611,127 +1602,108 @@ class FeedSchedulerService {
         bypassFailureBackoff: scope.bypassFailureBackoff === true,
       });
     } catch (error) {
-      logger.error('Scheduler', 'Native background refresh cycle failed', { error, cycleId });
-      this.needsResumeCatchUp = true;
+      if (!signal.aborted && !isFeedRefreshCancelled(error)) {
+        logger.error('Scheduler', 'Native background refresh cycle failed', { error, cycleId });
+        this.needsResumeCatchUp = true;
+      }
     } finally {
-      await progressPublisher.dispose();
+      await progressPublisher.flush();
       if (this.activeNativeCycleKey === nativeCycleKey) {
         this.activeNativeCycleKey = null;
       }
     }
   }
 
-  /**
-   * Progressive mid-cycle publishing for long native cycles. Per-feed insert
-   * results accumulate and re-publish (count sync + `feeds-batch-updated`) at
-   * most once per NATIVE_CYCLE_PROGRESS_PUBLISH_INTERVAL_MS. Emissions are
-   * idempotent against the cycle-end publish: FeedContext merges pending
-   * updates with Math.max and the count sync is a pure recompute.
-   */
+  private reconcileInterruptedFeed(feedId: string): void {
+    // A progress batch may reach the renderer after the station pause already
+    // stashed this feed. The draining cycle still owns the settled outcome.
+    const interrupted = this.pendingInterruptedScope;
+    if (!this.activeCycleScopeRestashed || !interrupted?.feedIds.delete(feedId)) {
+      return;
+    }
+    if (interrupted.feedIds.size === 0) {
+      this.pendingInterruptedScope = null;
+      if (!this.pendingImportRefreshFeedIds?.size) {
+        this.clearPendingCycleTick();
+      }
+    }
+  }
+
+  /** Publish each feed once, using the same committed counts for progress and final delivery. */
   private createNativeCycleProgressPublisher(cycleId: number): {
-    noteFeedInserted: (feedId: string, insertedCount?: number | null) => void;
-    dispose: () => Promise<void>;
+    noteFeedResult: (feed: SchedulerNativeCycleFeedPayload) => void;
+    flush: () => Promise<void>;
   } {
-    const pendingInsertedByFeedId = new Map<string, number>();
+    const pending = new Map<string, SchedulerNativeCycleFeedPayload>();
+    const publishedFeedIds = new Set<string>();
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    let flushInFlight = false;
+    let inFlight = Promise.resolve();
 
-    const flush = async (options?: { force?: boolean }): Promise<void> => {
-      if (flushInFlight || pendingInsertedByFeedId.size === 0) {
-        return;
+    const flush = (): Promise<void> => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
       }
-      // Mid-cycle flushes only while this cycle is still the active one;
-      // dispose may force one final publish after supersede so committed
-      // inserts still reach the UI keyed by this cycleId.
-      if (!options?.force && cycleId !== this.activeCycleId) {
-        return;
+      if (pending.size === 0) {
+        return inFlight;
       }
-      flushInFlight = true;
-      const batch = new Map(pendingInsertedByFeedId);
-      pendingInsertedByFeedId.clear();
 
-      try {
-        const syncedCounts = await articleStore.syncFeedCountsBatch(Array.from(batch.keys()));
-        if (syncedCounts.length > 0) {
-          feedLibraryMutationBus.publishFeedsCountsUpdated(
-            syncedCounts.map((counts) => ({
-              feedId: counts.feedId,
-              unreadCount: counts.unreadCount,
-              articleCount: counts.articleCount,
-            })),
-          );
+      const batch = [...pending.values()];
+      pending.clear();
+      for (const feed of batch) {
+        publishedFeedIds.add(feed.feedId);
+      }
+      inFlight = inFlight.then(async () => {
+        const committedCounts = [];
+        const missingCounts = [];
+        const updates = [];
+        for (const feed of batch) {
+          const counts = getCommittedFeedCounts(feed);
+          if (counts) {
+            committedCounts.push(counts);
+          } else {
+            missingCounts.push(feed.feedId);
+          }
+          const insertedCount = feed.insertedCount ?? 0;
+          if (insertedCount > 0) {
+            updates.push({ feedId: feed.feedId, newArticleCount: insertedCount });
+          }
         }
-
-        this.emit({
-          type: 'feeds-batch-updated',
-          cycleId,
-          updates: Array.from(batch, ([feedId, newArticleCount]) => ({
-            feedId,
-            newArticleCount,
-          })),
-        });
-      } catch (error) {
-        logger.warn('Scheduler', 'Failed to publish native cycle insert progress', {
-          error,
-          cycleId,
-        });
-      } finally {
-        flushInFlight = false;
-      }
+        if (committedCounts.length > 0) {
+          feedLibraryMutationBus.publishFeedsCountsUpdated(committedCounts);
+        }
+        if (missingCounts.length > 0) {
+          await this.syncAndPublishFeedCounts(missingCounts, cycleId);
+        }
+        if (updates.length > 0) {
+          this.emit({ type: 'feeds-batch-updated', cycleId, updates });
+        }
+      }).catch((error: unknown) => {
+        logger.warn('Scheduler', 'Failed to publish native cycle insert progress', { error, cycleId });
+      });
+      return inFlight;
     };
 
     return {
-      noteFeedInserted: (feedId, insertedCount) => {
-        if (!insertedCount || insertedCount <= 0) {
+      noteFeedResult: (feed) => {
+        if (
+          feed.error || isNativeFeedResultCancelled(feed) || publishedFeedIds.has(feed.feedId)
+          || (feed.status !== 'changed' && (feed.insertedCount ?? 0) <= 0)
+        ) {
           return;
         }
-        pendingInsertedByFeedId.set(
-          feedId,
-          Math.max(pendingInsertedByFeedId.get(feedId) ?? 0, insertedCount),
-        );
-        if (flushTimer !== null) {
-          return;
-        }
-        flushTimer = setTimeout(() => {
-          flushTimer = null;
-          void flush();
-        }, NATIVE_CYCLE_PROGRESS_PUBLISH_INTERVAL_MS);
-      },
-      dispose: async () => {
-        if (flushTimer !== null) {
-          clearTimeout(flushTimer);
-          flushTimer = null;
-        }
-        if (pendingInsertedByFeedId.size > 0) {
-          await flush({ force: true });
+        pending.set(feed.feedId, { ...pending.get(feed.feedId), ...feed });
+        if (flushTimer === null) {
+          flushTimer = setTimeout(() => {
+            flushTimer = null;
+            if (cycleId === this.activeCycleId) {
+              void flush();
+            }
+          }, NATIVE_CYCLE_PROGRESS_PUBLISH_INTERVAL_MS);
         }
       },
+      flush,
     };
-  }
-
-  private async publishCommittedCycleResults(
-    result: NativeFeedRefreshResult,
-    cycleId: number,
-  ): Promise<void> {
-    const feedIdsToSync = collectFeedIdsNeedingCountSync(result.feedResults);
-    if (feedIdsToSync.length > 0) {
-      await this.syncAndPublishFeedCounts(feedIdsToSync, cycleId);
-    }
-
-    // Native cycles bypass the per-feed `feed-updated` emit in the legacy
-    // path; without this batch event the article list is never re-queried
-    // after a background cycle inserts articles (list stays stale until the
-    // next cold switch).
-    if (result.insertedByFeedId.size > 0) {
-      this.emit({
-        type: 'feeds-batch-updated',
-        cycleId,
-        updates: Array.from(result.insertedByFeedId, ([feedId, newArticleCount]) => ({
-          feedId,
-          newArticleCount,
-        })),
-      });
-    }
   }
 
   /**
@@ -1864,8 +1836,7 @@ class FeedSchedulerService {
       // so also honour the cycle signal and the structured cancel code.
       if (
         signal.aborted
-        || (error instanceof Error && error.name === 'AbortError')
-        || parseStructuredCommandError(error)?.code === 'FEED_REQUEST_CANCELLED'
+        || isFeedRefreshCancelled(error)
       ) {
         recordRobustnessEvent('scheduler.cancelledFetchSkipped');
         return;

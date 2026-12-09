@@ -1,28 +1,5 @@
 import * as cheerio from 'cheerio';
-import Prism from 'prismjs';
-import 'prismjs/components/prism-markup';
-import 'prismjs/components/prism-css';
-import 'prismjs/components/prism-clike';
-import 'prismjs/components/prism-javascript';
-import 'prismjs/components/prism-jsx';
-import 'prismjs/components/prism-typescript';
-import 'prismjs/components/prism-tsx';
-import 'prismjs/components/prism-json';
-import 'prismjs/components/prism-bash';
-import 'prismjs/components/prism-python';
-import 'prismjs/components/prism-sql';
-import 'prismjs/components/prism-yaml';
-import 'prismjs/components/prism-markdown';
-import 'prismjs/components/prism-swift';
-import 'prismjs/components/prism-go';
-import 'prismjs/components/prism-rust';
-import 'prismjs/components/prism-c';
-import 'prismjs/components/prism-cpp';
-import 'prismjs/components/prism-java';
-import 'prismjs/components/prism-ruby';
-import 'prismjs/components/prism-markup-templating';
-import 'prismjs/components/prism-php';
-import 'prismjs/components/prism-kotlin';
+import { detectCodeLanguage, highlightCode } from '@/services/articles/prismHighlight';
 import type {
   ArticleViewPreprocessTaskPayload,
   ArticleViewPreprocessTaskResult,
@@ -67,37 +44,11 @@ const normalizeSrcset = (srcset: string, baseUrl?: string): string => srcset
   .filter(Boolean)
   .join(', ');
 
-const detectCodeLanguage = (classCandidates: string): string => {
-  const normalized = classCandidates.toLowerCase();
-
-  if (normalized.includes('highlight-source-shell') || normalized.includes('language-shell') || normalized.includes('language-bash') || normalized.includes('language-terminal') || normalized.includes('language-sh')) return 'bash';
-  if (normalized.includes('highlight-source-python') || normalized.includes('language-python') || normalized.includes('language-py')) return 'python';
-  if (normalized.includes('highlight-source-typescript') || normalized.includes('language-typescript') || normalized.includes('language-ts')) return 'typescript';
-  if (normalized.includes('highlight-source-tsx') || normalized.includes('language-tsx')) return 'tsx';
-  if (normalized.includes('highlight-source-jsx') || normalized.includes('language-jsx')) return 'jsx';
-  if (normalized.includes('highlight-source-javascript') || normalized.includes('language-javascript') || normalized.includes('language-js')) return 'javascript';
-  if (normalized.includes('highlight-source-json') || normalized.includes('language-json')) return 'json';
-  if (normalized.includes('highlight-source-sql') || normalized.includes('language-sql')) return 'sql';
-  if (normalized.includes('highlight-source-yaml') || normalized.includes('language-yaml') || normalized.includes('language-yml')) return 'yaml';
-  if (normalized.includes('highlight-text-html') || normalized.includes('language-html') || normalized.includes('language-markup')) return 'markup';
-  if (normalized.includes('highlight-source-css') || normalized.includes('language-css')) return 'css';
-  if (normalized.includes('highlight-source-markdown') || normalized.includes('language-markdown')) return 'markdown';
-  if (normalized.includes('highlight-source-swift') || normalized.includes('language-swift')) return 'swift';
-  if (normalized.includes('highlight-source-go') || normalized.includes('language-go')) return 'go';
-  if (normalized.includes('highlight-source-rust') || normalized.includes('language-rust')) return 'rust';
-  if (normalized.includes('highlight-source-c ') || (normalized.includes('language-c') && !normalized.includes('language-cpp') && !normalized.includes('language-c++'))) return 'c';
-  if (normalized.includes('highlight-source-cpp') || normalized.includes('language-cpp') || normalized.includes('language-c++')) return 'cpp';
-  if (normalized.includes('highlight-source-java') || normalized.includes('language-java')) return 'java';
-  if (normalized.includes('highlight-source-ruby') || normalized.includes('language-ruby')) return 'ruby';
-  if (normalized.includes('highlight-source-php') || normalized.includes('language-php')) return 'php';
-  if (normalized.includes('highlight-source-kotlin') || normalized.includes('language-kotlin')) return 'kotlin';
-
-  return 'none';
-};
-
-export const preprocessArticleViewHtml = (
-  payload: ArticleViewPreprocessTaskPayload
-): ArticleViewPreprocessTaskResult => {
+export const preprocessArticleViewHtml = async (
+  payload: ArticleViewPreprocessTaskPayload,
+  signal?: AbortSignal,
+): Promise<ArticleViewPreprocessTaskResult> => {
+  if (signal?.aborted) throw new DOMException('Task aborted', 'AbortError');
   const $ = cheerio.load(payload.html);
   const baseUrl = payload.baseUrl;
 
@@ -157,6 +108,7 @@ export const preprocessArticleViewHtml = (
     }
   });
 
+  const highlights: Promise<void>[] = [];
   $('pre').each((_, element) => {
     const pre = $(element);
     let code = pre.children('code').first();
@@ -170,22 +122,18 @@ export const preprocessArticleViewHtml = (
       code.text(code.text());
     }
 
-    const classCandidates = [
+    const language = detectCodeLanguage(
       code.attr('class') || '',
       pre.attr('class') || '',
-      code.closest('[class*="highlight-source-"]').attr('class') || '',
-    ].join(' ');
-    const language = detectCodeLanguage(classCandidates);
-    const normalizedLanguage = Prism.languages[language] ? language : 'none';
-    const codeText = code.text();
-
-    code.addClass(`language-${normalizedLanguage}`);
-    pre.addClass(`language-${normalizedLanguage}`);
-
-    if (normalizedLanguage !== 'none') {
-      code.html(Prism.highlight(codeText, Prism.languages[normalizedLanguage], normalizedLanguage));
-    } else {
-      code.text(codeText);
+      code.closest('[class*="highlight-source-"], [class*="highlight-text-"]').attr('class') || '',
+    );
+    code.addClass('language-' + (language ?? 'none'));
+    pre.addClass('language-' + (language ?? 'none'));
+    if (language) {
+      highlights.push(highlightCode(code.text(), language, signal).then((html) => {
+        if (signal?.aborted) throw new DOMException('Task aborted', 'AbortError');
+        if (html !== null) code.html(html);
+      }));
     }
   });
 
@@ -282,6 +230,8 @@ export const preprocessArticleViewHtml = (
 
   promoteYouTubeMediaAnchors($);
 
+  await Promise.all(highlights);
+  if (signal?.aborted) throw new DOMException('Task aborted', 'AbortError');
   return {
     html: $('body').html() || $.root().html() || payload.html,
   };

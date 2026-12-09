@@ -15,6 +15,13 @@ edition = "2021"
 name = "kiji_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# The MCP and background-shell guards recover with catch_unwind.
+panic = "unwind"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -35,7 +42,7 @@ base64 = "0.22.1"
 uuid = { version = "1.18.1", features = ["v4"] }
 zip = { version = "9.3.0", default-features = false, features = ["deflate"] }
 html2md = "0.2.15"
-sysinfo = "0.37.2"
+sysinfo = { version = "0.37.2", default-features = false, features = ["system", "disk"] }
 sys-locale = "0.3.2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }

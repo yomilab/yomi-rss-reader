@@ -68,6 +68,8 @@ pub struct SchedulerNativeCyclePreviewRequest {
     pub execute: Option<bool>,
     /// Renderer-assigned cycle identity for progress routing and cancellation.
     pub cycle_id: Option<String>,
+    /// Background cycles can coalesce progress and reclaim transient memory.
+    pub background: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,14 +77,21 @@ pub struct SchedulerNativeCyclePreviewRequest {
 pub struct SchedulerNativeCycleFeedResult {
     pub feed_id: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inserted_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub article_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchedulerNativeCyclePreviewResponse {
-    pub plan: SchedulerRunPlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<SchedulerRunPlan>,
     pub queued_count: usize,
     pub executed_feed_count: usize,
     pub changed_feeds: usize,
@@ -102,14 +111,20 @@ pub struct SchedulerNativeCycleStartPayload {
     pub cycle_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SchedulerNativeCycleFeedPayload {
-    pub feed_id: String,
-    pub inserted_count: Option<i64>,
-    pub error: Option<String>,
+pub struct SchedulerNativeCycleFeedPayload<'a> {
+    #[serde(flatten)]
+    pub feed: &'a SchedulerNativeCycleFeedResult,
     pub cycle_id: Option<String>,
     pub request_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerNativeCycleFeedBatchPayload<'a> {
+    pub feeds: Vec<SchedulerNativeCycleFeedResult>,
+    pub cycle_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

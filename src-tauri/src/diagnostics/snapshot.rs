@@ -1,20 +1,187 @@
 use super::state::{
     timestamp, MainProcessSnapshot, PerformanceSnapshot, ProcessSnapshot, ResourceTotalsSnapshot,
 };
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 use sysinfo::{Pid, Process, ProcessesToUpdate, System};
 
+pub(crate) const FULL_SNAPSHOT_TTL: Duration = Duration::from_secs(15);
+
+static SELF_PROCESS: LazyLock<Mutex<SelfProcessSampler>> = LazyLock::new(Mutex::default);
+static FULL_SNAPSHOT: LazyLock<Mutex<FullSnapshotCache>> = LazyLock::new(Mutex::default);
+
 #[tauri::command]
-pub fn diagnostics_performance_snapshot() -> Result<PerformanceSnapshot, String> {
-    Ok(capture_performance_snapshot())
+pub async fn diagnostics_performance_snapshot(
+    full: Option<bool>,
+) -> Result<PerformanceSnapshot, String> {
+    if full == Some(true) {
+        return tauri::async_runtime::spawn_blocking(|| {
+            capture_full_performance_snapshot(FULL_SNAPSHOT_TTL)
+        })
+        .await
+        .map_err(|error| format!("Failed to capture performance snapshot: {error}"));
+    }
+
+    Ok(capture_lightweight_performance_snapshot())
 }
 
-pub fn capture_performance_snapshot() -> PerformanceSnapshot {
-    let mut system = System::new();
-    capture_performance_snapshot_with_system(&mut system)
+#[derive(Default)]
+pub(crate) struct SelfProcessSampler {
+    #[cfg(target_os = "macos")]
+    previous: Option<(Instant, u64)>,
+    #[cfg(not(target_os = "macos"))]
+    system: System,
 }
 
-pub(crate) fn capture_performance_snapshot_with_system(system: &mut System) -> PerformanceSnapshot {
+#[derive(Default)]
+struct SelfProcessUsage {
+    rss_mb: f64,
+    physical_footprint_mb: Option<f64>,
+    cpu: f64,
+}
+
+impl SelfProcessSampler {
+    #[cfg(target_os = "macos")]
+    fn sample(&mut self) -> Option<SelfProcessUsage> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
+        // proc_pid_rusage fills the V4 buffer on success.
+        let result = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                usage.as_mut_ptr().cast(),
+            )
+        };
+        if result != 0 {
+            return None;
+        }
+        let usage = unsafe { usage.assume_init() };
+        let now = Instant::now();
+        let ticks = usage.ri_user_time.saturating_add(usage.ri_system_time);
+        let cpu = match self.previous.replace((now, ticks)) {
+            Some((previous_at, previous_ticks)) if now > previous_at => {
+                let elapsed_ns = now.duration_since(previous_at).as_secs_f64() * 1e9;
+                let cpu_ns = ticks.saturating_sub(previous_ticks) as f64 * mach_ns_per_tick();
+                round_one_decimal(cpu_ns / elapsed_ns * 100.0)
+            }
+            _ => 0.0,
+        };
+        Some(SelfProcessUsage {
+            rss_mb: bytes_to_mb(usage.ri_resident_size),
+            physical_footprint_mb: Some(bytes_to_mb(usage.ri_phys_footprint)),
+            cpu,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn sample(&mut self) -> Option<SelfProcessUsage> {
+        use sysinfo::ProcessRefreshKind;
+
+        let pid = Pid::from_u32(std::process::id());
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu()
+                .without_tasks(),
+        );
+        self.system.process(pid).map(|process| SelfProcessUsage {
+            rss_mb: bytes_to_mb(process.memory()),
+            physical_footprint_mb: None,
+            cpu: round_one_decimal(f64::from(process.cpu_usage())),
+        })
+    }
+
+    pub(crate) fn capture(&mut self) -> PerformanceSnapshot {
+        let usage = self.sample().unwrap_or_default();
+        let pid = std::process::id();
+        let processes = vec![ProcessSnapshot {
+            pid,
+            name: env!("CARGO_PKG_NAME").to_string(),
+            process_type: "native".to_string(),
+            cpu: usage.cpu,
+            memory_mb: usage.rss_mb,
+        }];
+        PerformanceSnapshot {
+            timestamp: timestamp(),
+            totals: resource_totals(&processes),
+            processes,
+            main: main_process_snapshot(pid, usage.rss_mb, usage.physical_footprint_mb),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // Use the existing libc binding for the Mach timebase.
+fn mach_ns_per_tick() -> f64 {
+    static NS_PER_TICK: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *NS_PER_TICK.get_or_init(|| {
+        let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
+        if unsafe { libc::mach_timebase_info(&mut timebase) } == 0 && timebase.denom != 0 {
+            f64::from(timebase.numer) / f64::from(timebase.denom)
+        } else {
+            0.0
+        }
+    })
+}
+
+pub(crate) fn capture_lightweight_performance_snapshot() -> PerformanceSnapshot {
+    SELF_PROCESS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .capture()
+}
+
+#[derive(Default)]
+struct FullSnapshotCache {
+    system: System,
+    latest: Option<(Instant, PerformanceSnapshot)>,
+}
+
+impl FullSnapshotCache {
+    fn capture(&mut self, now: Instant, ttl: Duration) -> PerformanceSnapshot {
+        if let Some((sampled_at, snapshot)) = &self.latest {
+            if now.saturating_duration_since(*sampled_at) < ttl {
+                return snapshot.clone();
+            }
+        }
+        let snapshot = capture_process_inventory(&mut self.system);
+        self.latest = Some((Instant::now(), snapshot.clone()));
+        snapshot
+    }
+}
+
+/// Call only from a background or blocking worker. The lock coalesces
+/// simultaneous requests and preserves sysinfo's CPU sampling baseline.
+pub(crate) fn capture_full_performance_snapshot(ttl: Duration) -> PerformanceSnapshot {
+    let mut cache = FULL_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.capture(Instant::now(), ttl)
+}
+
+fn main_process_snapshot(
+    pid: u32,
+    rss_mb: f64,
+    physical_footprint_mb: Option<f64>,
+) -> MainProcessSnapshot {
+    MainProcessSnapshot {
+        pid,
+        rss_mb,
+        physical_footprint_mb,
+        heap_used_mb: 0.0,
+        heap_total_mb: 0.0,
+        external_mb: 0.0,
+        handles: 0,
+        requests: 0,
+    }
+}
+
+fn capture_process_inventory(system: &mut System) -> PerformanceSnapshot {
     let pid = std::process::id();
     let current_pid = Pid::from_u32(pid);
     system.refresh_processes(ProcessesToUpdate::All, true);
@@ -34,20 +201,15 @@ pub(crate) fn capture_performance_snapshot_with_system(system: &mut System) -> P
     processes.sort_by_key(|process| (process.process_type.clone(), process.pid));
 
     let totals = resource_totals(&processes);
+    let physical_footprint_mb = capture_lightweight_performance_snapshot()
+        .main
+        .physical_footprint_mb;
 
     PerformanceSnapshot {
         timestamp: timestamp(),
         processes,
         totals,
-        main: MainProcessSnapshot {
-            pid,
-            rss_mb,
-            heap_used_mb: 0.0,
-            heap_total_mb: 0.0,
-            external_mb: 0.0,
-            handles: 0,
-            requests: 0,
-        },
+        main: main_process_snapshot(pid, rss_mb, physical_footprint_mb),
     }
 }
 
@@ -201,12 +363,46 @@ fn bytes_to_mb(bytes: u64) -> f64 {
 }
 
 fn round_one_decimal(value: f64) -> f64 {
-    (value * 10.0).round() / 10.0
+    (value * 10.0).round() / 10.0 + 0.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lightweight_sample_reports_only_self_with_valid_rss_and_cpu() {
+        let mut sampler = SelfProcessSampler::default();
+        sampler.capture();
+        let sample = sampler.capture();
+        assert_eq!(sample.processes.len(), 1);
+        assert_eq!(sample.processes[0].pid, std::process::id());
+        assert!(sample.main.rss_mb > 0.0);
+        #[cfg(target_os = "macos")]
+        assert!(sample.main.physical_footprint_mb.unwrap() > 0.0);
+        assert!(sample.totals.cpu.is_finite() && !sample.totals.cpu.is_sign_negative());
+        assert_eq!(sample.totals.webkit_memory_mb.to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn full_snapshot_reuses_fresh_inventory_and_refreshes_at_expiry() {
+        let mut cache = FullSnapshotCache::default();
+        let now = Instant::now();
+        let mut cached = capture_lightweight_performance_snapshot();
+        cached.timestamp = "cached-inventory".to_string();
+        cache.latest = Some((now, cached));
+
+        let reused = cache.capture(now + Duration::from_secs(14), FULL_SNAPSHOT_TTL);
+        assert_eq!(reused.timestamp, "cached-inventory");
+        assert!(cache.system.processes().is_empty());
+
+        let refreshed = cache.capture(now + FULL_SNAPSHOT_TTL, FULL_SNAPSHOT_TTL);
+        assert_ne!(refreshed.timestamp, "cached-inventory");
+        assert_eq!(
+            cache.latest.as_ref().unwrap().1.timestamp,
+            refreshed.timestamp
+        );
+    }
 
     #[test]
     fn classifies_webkit_xpc_processes() {

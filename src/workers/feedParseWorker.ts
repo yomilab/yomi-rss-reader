@@ -1,4 +1,4 @@
-import { parseFeedWithDiagnostics } from '@/services/feeds/feedsFetcher';
+import { parseFeedWithDiagnostics } from '@/services/feeds/feedParser';
 import type { FeedItem, FeedParseResultWithDiagnostics } from '@/services/feeds/feedsFetcher';
 
 interface ParseRequest {

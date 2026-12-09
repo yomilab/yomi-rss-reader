@@ -46,18 +46,14 @@ pub fn create_fts_prefix_query(search_text: &str) -> Option<String> {
 }
 
 /// `WITH` clause for a search statement: the rowids whose title,
-/// description or author match `fts_query`, materialized once so every
+/// description or author match the bound query, materialized once so every
 /// [`search_tier_sql`] use in the statement (select list, keyset cursor,
 /// grouped station page) shares one FTS lookup. On the v18 table (no `body`
 /// column, backfill still running) it holds every match.
-///
-/// `fts_query` comes from [`create_fts_prefix_query`] (quoted alphanumeric
-/// tokens only); it is inlined so the clause does not shift the statement's
-/// positional parameters.
-pub fn search_meta_cte_sql(table: &str, fts_query: &str) -> String {
-    let meta_query = format!("{{title description author}} : ({fts_query})").replace('\'', "''");
-    format!(
-        "WITH search_meta(rowid) AS MATERIALIZED (SELECT rowid FROM {table} WHERE {table} MATCH '{meta_query}')\n"
+pub fn search_meta_cte_sql(table: &str, fts_query: &str) -> (String, String) {
+    (
+        format!("WITH search_meta(rowid) AS MATERIALIZED (SELECT rowid FROM {table} WHERE {table} MATCH ?)\n"),
+        format!("{{title description author}} : ({fts_query})"),
     )
 }
 
@@ -640,6 +636,7 @@ mod tests {
                 search_text: Some(text.to_string()),
                 search_epoch: None,
                 include_total: Some(true),
+                ..Default::default()
             },
         )
         .expect("saved search");

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, afterAll, vi, type Mock } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
@@ -7,15 +7,19 @@ import type { Article } from '@/types/article';
 import { tagsManager } from '@/services/tags/tagsManager';
 import * as articleStore from '@/stores/articleStore';
 import * as feedStore from '@/stores/feedStore';
+import { tauriClient } from '@/lib/tauriClient';
+import * as tauriEvents from '@tauri-apps/api/event';
+import { feedLibraryMutationBus } from '@/services/ui/feedLibraryMutationBus';
 import { logger } from '@/services/logger';
 import {
   getRobustnessSnapshot,
   resetRobustnessMetricsForTests,
 } from '@/services/diagnostics/robustnessMetrics';
-import {
-  cancelSourceSelectionRefreshSchedule,
-  SOURCE_SELECTION_MIN_REFRESH_DELAY_MS,
-} from '@/services/feeds/sourceSelectionPaintGate';
+
+vi.mock('@tauri-apps/api/event', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tauri-apps/api/event')>();
+  return { ...actual, listen: vi.fn(actual.listen) };
+});
 
 vi.mock('@/stores/articleStore', () => ({
   beginSearch: vi.fn().mockResolvedValue('1'),
@@ -235,19 +239,10 @@ describe('FeedContext scheduler refresh', () => {
   });
 
   afterEach(() => {
-    cancelSourceSelectionRefreshSchedule();
     act(() => {
       root.unmount();
     });
     container.remove();
-  });
-
-  // In-flight paint-gate awaits still call window.setTimeout after cancel.
-  // Drain them before Vitest tears down jsdom (CI: ReferenceError: window is not defined).
-  afterAll(async () => {
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, SOURCE_SELECTION_MIN_REFRESH_DELAY_MS + 80);
-    });
   });
 
   it('refreshes the active feed when the scheduler inserts new articles', async () => {
@@ -285,7 +280,7 @@ describe('FeedContext scheduler refresh', () => {
     expect(getRobustnessSnapshot().counters['feedContext.asyncPhaseFailed']).toBeUndefined();
   });
 
-  it('refreshes the active feed from a native feeds-batch-updated event at cycle end', async () => {
+  it('refreshes the active feed from batched native progress without recounting committed counts', async () => {
     const initialArticles = [createArticle('hash-a1', 'feed-1')];
     const refreshedArticles = [createArticle('hash-a2', 'feed-1'), ...initialArticles];
 
@@ -304,23 +299,43 @@ describe('FeedContext scheduler refresh', () => {
       expect(latestContext!.articles.map((article) => article.hash)).toEqual(['hash-a1']);
     });
 
-    // Native cycles report all inserts as one batch followed by cycle-complete
-    // (no per-feed feed-updated events).
-    await act(async () => {
-      __emitSchedulerEvent({
-        type: 'feeds-batch-updated',
-        updates: [
-          { feedId: 'feed-1', newArticleCount: 1 },
-          { feedId: 'feed-2', newArticleCount: 3 },
-        ],
-      });
-      __emitSchedulerEvent({ type: 'cycle-complete' });
+    const { feedScheduler: nativeScheduler } = await vi.importActual<
+      typeof import('@/services/scheduler/feedSchedulerService')
+    >('@/services/scheduler/feedSchedulerService');
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    const listen = vi.mocked(tauriEvents.listen).mockImplementation(async (event, handler) => {
+      handlers.set(event, handler as (event: { payload: unknown }) => void);
+      return () => { handlers.delete(event); };
     });
+    const feedResults = [
+      { feedId: 'feed-1', status: 'changed', insertedCount: 1, articleCount: 2, unreadCount: 1 },
+      { feedId: 'feed-2', status: 'changed', insertedCount: 3, articleCount: 3, unreadCount: 3 },
+    ];
+    const preview = vi.spyOn(tauriClient.scheduler, 'previewNativeCycle').mockImplementation(async (request) => {
+      handlers.get('scheduler:native-cycle-feed')?.({ payload: { cycleId: request.cycleId, feeds: feedResults } });
+      return {
+        queuedCount: 2, executedFeedCount: 2, changedFeeds: 2, notModifiedFeeds: 0,
+        failedFeeds: 0, insertedArticles: 4, feedResults,
+      };
+    });
+    const unsubscribe = nativeScheduler.on(__emitSchedulerEvent);
 
-    await waitForExpectation(() => {
-      expect(latestContext!.articles.map((article) => article.hash)).toEqual(['hash-a2', 'hash-a1']);
-      expect(Array.from(latestContext!.newArticleHashes)).toEqual(['hash-a2']);
-    });
+    try {
+      await act(async () => { nativeScheduler.boostMany(['feed-1', 'feed-2']); });
+      await waitForExpectation(() => {
+        expect(latestContext!.articles.map((article) => article.hash)).toEqual(['hash-a2', 'hash-a1']);
+        expect(Array.from(latestContext!.newArticleHashes)).toEqual(['hash-a2']);
+      });
+      expect(feedLibraryMutationBus.getFeedsCountsUpdated()?.feeds).toContainEqual({
+        id: 'feed-1', articleCount: 2, unreadCount: 1,
+      });
+      expect(articleStore.syncFeedCountsBatch).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      await nativeScheduler.stop();
+      preview.mockRestore();
+      listen.mockReset();
+    }
   });
 
   it('ignores a feeds-batch-updated event that does not touch the active source', async () => {
@@ -767,6 +782,64 @@ describe('FeedContext scheduler refresh', () => {
     expect(latestContext!.newArticleHashes.size).toBe(0);
   });
 
+  it.each([false, true])('reconciles a deep list after a background insert (overlap changed: %s)', async (overlapChanged) => {
+    const stored = Array.from({ length: 1300 }, (_, index) => createArticle(`hash-${index}`, 'feed-1'));
+    const anchor = stored[880];
+    let rows = stored;
+    (articleStore.query as vi.Mock).mockImplementation(async (query: {
+      cursor?: { hash: string };
+      limit: number;
+    }) => {
+      const offset = query.cursor ? rows.findIndex((row) => row.hash === query.cursor!.hash) + 1 : 0;
+      return {
+        articles: rows.slice(offset, offset + query.limit),
+        total: rows.length,
+        hasMore: offset + query.limit < rows.length,
+      };
+    });
+    await renderProvider();
+    await act(async () => {
+      await latestContext!.selectSmartView('all');
+    });
+    await waitForExpectation(() => expect(latestContext!.articles).toHaveLength(100));
+    for (let page = 1; page < 12; page += 1) {
+      await act(async () => {
+        await latestContext!.loadMoreArticles();
+      });
+    }
+    expect(latestContext!.articles).toHaveLength(1200);
+    act(() => {
+      latestContext!.syncArticleListViewport({
+        isSearchActive: false,
+        isAtTop: false,
+        anchorHash: anchor.hash,
+        scrollTop: 8_000,
+      });
+    });
+    vi.mocked(articleStore.query).mockClear();
+    rows = [createArticle('background-new', 'feed-1'), ...stored];
+    if (overlapChanged) {
+      rows.splice(2, 1);
+    }
+    await act(async () => {
+      __emitSchedulerEvent({ type: 'feed-updated', feedId: 'feed-1', newArticleCount: 1 });
+      __emitSchedulerEvent({ type: 'cycle-complete' });
+    });
+    await waitForExpectation(() => expect(latestContext!.articles[0]?.hash).toBe('background-new'));
+    expect(vi.mocked(articleStore.query).mock.calls.map(([request]) => request.limit)).toEqual(
+      overlapChanged ? [200, 1201] : [200],
+    );
+    expect(latestContext!.articles).toContain(anchor);
+    expect(latestContext!.articleListScrollRequest).toMatchObject({
+      mode: 'anchor',
+      anchorHash: anchor.hash,
+      prependedItemCount: overlapChanged ? 0 : 1,
+    });
+    if (overlapChanged) {
+      expect(latestContext!.articles.map((article) => article.hash)).not.toContain(stored[1].hash);
+    }
+  });
+
   it('resumes a deferred background apply after load-more finishes', async () => {
     const firstPage = Array.from({ length: 100 }, (_, index) => createArticle(`hash-a${index}`, 'feed-1'));
     const pageTwo = [createArticle('hash-more', 'feed-1')];
@@ -776,6 +849,7 @@ describe('FeedContext scheduler refresh', () => {
     (articleStore.query as vi.Mock).mockImplementation((query: {
       feedIds?: string[];
       includeTotal?: boolean;
+      countOnly?: boolean;
       cursor?: { hash: string };
       limit?: number;
     }) => {
@@ -788,8 +862,8 @@ describe('FeedContext scheduler refresh', () => {
       if (query.includeTotal === false) {
         return Promise.resolve({ articles: firstPage, total: 0 });
       }
-      if (query.includeTotal === true && query.limit === 1) {
-        return Promise.resolve({ articles: firstPage.slice(0, 1), total: 500 });
+      if (query.countOnly) {
+        return Promise.resolve({ articles: [], total: 500 });
       }
       const limit = query.limit ?? refreshed.length;
       return Promise.resolve({ articles: refreshed.slice(0, limit), total: 501 });

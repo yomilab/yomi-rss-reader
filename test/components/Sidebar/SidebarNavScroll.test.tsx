@@ -1,7 +1,10 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import React from 'react';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { Sidebar } from '@/components/Sidebar/Sidebar';
+import { feedRefreshActivity } from '@/services/feeds/feedRefreshActivity';
+
+const renders = vi.hoisted(() => ({ stationTree: vi.fn(), syncIndicator: vi.fn() }));
 
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
@@ -11,7 +14,10 @@ vi.mock('@tauri-apps/api/window', () => ({
 }));
 
 vi.mock('@/components/Sidebar/TagManager', () => ({
-  TagManager: () => <div data-component="stations" />,
+  TagManager: () => {
+    renders.stationTree();
+    return <div data-component="stations" />;
+  },
 }));
 
 vi.mock('@/components/Sidebar/FeedList', () => ({
@@ -33,23 +39,15 @@ vi.mock('@/components/Sidebar/BottomWidget', () => ({
 }));
 
 vi.mock('@/components/Sidebar/SyncIndicator', () => ({
-  SyncIndicator: () => <p data-component="sync-indicator" />,
+  SyncIndicator: ({ text }: { text: string }) => {
+    renders.syncIndicator(text);
+    return <p data-component="sync-indicator" />;
+  },
 }));
 
 vi.mock('@/contexts/FeedContext', () => ({
-  useFeedCollectionArticles: () => ({ articles: [] }),
-  useFeedNavigation: () => ({ selectedSmartView: null }),
+  useFeedSavedListEmpty: () => false,
   useFeedUI: () => ({ totalFeeds: 0, feedLibraryVersion: 0 }),
-}));
-
-vi.mock('@/hooks/useFeedRefreshActivity', () => ({
-  useFeedRefreshActivity: () => ({
-    displayFeedCount: 0,
-    isAnyFeedRefreshing: false,
-    isBackgroundFeedRefreshing: false,
-    interactiveRefreshScopeTotal: 0,
-    interactiveRefreshCompleted: 0,
-  }),
 }));
 
 vi.mock('@/hooks/useUserMessageChannel', () => ({
@@ -83,6 +81,26 @@ describe('Sidebar nav scroll ownership', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it('updates refresh progress without re-rendering the station tree', async () => {
+    await act(async () => { render(<Sidebar />); });
+    renders.stationTree.mockClear();
+    let release!: (feedId?: string) => void;
+    act(() => {
+      release = feedRefreshActivity.beginQueuedFeeds(['a', 'b'], 'foreground', {
+        scopeKind: 'station',
+        scopeLabel: 'Daily',
+        scopeTotal: 2,
+      });
+    });
+    act(() => release('a'));
+    expect(renders.stationTree).not.toHaveBeenCalled();
+    expect(renders.syncIndicator).toHaveBeenLastCalledWith('Syncing 1/2 Daily');
+    act(() => {
+      release();
+      feedRefreshActivity.clearInteractiveRefreshScope();
+    });
   });
 
   it('scrolls stations plus unstationed feeds together under the Stations title', async () => {

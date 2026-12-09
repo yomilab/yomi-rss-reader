@@ -1,18 +1,10 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import React from 'react';
 import { cleanup, render } from '@testing-library/react';
 import {
   formatFeedRefreshStatus,
   SidebarSyncIndicator,
 } from '@/components/Sidebar/SidebarSyncIndicator';
-
-const collectionArticles = vi.hoisted(() => ({ articles: [] as Array<{ hash: string }> }));
-const navigation = vi.hoisted(() => ({ selectedSmartView: 'saved' as string | null }));
-
-vi.mock('@/contexts/FeedContext', () => ({
-  useFeedCollectionArticles: () => collectionArticles,
-  useFeedNavigation: () => navigation,
-}));
 
 const idleProps = {
   sidebarIndicatorText: null as string | null,
@@ -26,6 +18,7 @@ const idleProps = {
   isAnyFeedRefreshing: false,
   stationRefreshInProgress: false,
   showSyncing: false,
+  isSavedListEmpty: true,
   lastSyncTime: null as Date | null,
 };
 
@@ -44,8 +37,6 @@ const oldLoaderSlot = (container: HTMLElement) =>
 describe('SidebarSyncIndicator Saved-empty chrome', () => {
   afterEach(() => {
     cleanup();
-    collectionArticles.articles = [];
-    navigation.selectedSmartView = 'saved';
   });
 
   it('keeps No feeds above Saved-empty No articles when the library is empty', () => {
@@ -182,12 +173,12 @@ describe('SidebarSyncIndicator Saved-empty chrome', () => {
   });
 
   it('shows idle last-sync copy when no overlay or refresh is live', () => {
-    navigation.selectedSmartView = null;
     const { container } = render(
       <SidebarSyncIndicator
         {...idleProps}
         totalFeeds={12}
         lastSyncTime={new Date('2026-09-01T08:00:00')}
+        isSavedListEmpty={false}
       />,
     );
 

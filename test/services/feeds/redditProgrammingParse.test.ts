@@ -1,7 +1,7 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import { describe, it, expect } from "vitest";
-import { parseFeed } from "@/services/feeds/feedsFetcher";
+import { parseFeed } from "@/services/feeds/feedParser";
 import { parseFeedWithFeedsmith } from "@/services/feeds/feedsmithAdapter";
 import { convertFeedItemsToArticles } from "@/services/articles/articleConverter";
 

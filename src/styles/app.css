@@ -1,0 +1,140 @@
+body.layout-col-resizing {
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.app-window-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background-color: transparent !important;
+  background: transparent !important;
+}
+
+.app-window-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.app-container {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: transparent !important;
+  background: transparent !important;
+  border-radius: var(--app-window-radius);
+}
+
+.app-window-shell.has-app-menu-bar .app-container {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.app-deck-root {
+  position: relative;
+  display: flex;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  border-radius: inherit;
+}
+
+.app-layer {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  transform-origin: left center;
+}
+
+.app-layer-sidebar {
+  flex-shrink: 0;
+  z-index: 1;
+}
+
+.app-layer-main {
+  flex: 1;
+  min-width: 0;
+  z-index: 2;
+}
+
+.app-layer-article {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.app-layer-article .article-view {
+  pointer-events: auto;
+}
+
+.article-deck-loading {
+  display: grid;
+  height: 100%;
+  place-items: center;
+  background: var(--theme-article-view-solid-bg);
+  color: var(--theme-text-secondary);
+}
+
+/* While the deck slides, the sidebar/main layers move under the reader every
+   frame — running the reader's backdrop blur then would resample a full-screen
+   blur per frame, and the layer's in-flight transform empties the backdrop
+   anyway. Opaque solid for the whole overlay (opening / open / closing): the
+   deck stays painted for the close slide, so glass would show that layout. */
+.app-container.article-view-transitioning .app-layer {
+  will-change: transform;
+}
+
+.app-container.article-view-transitioning .article-view,
+.app-container.article-view-active .article-view-embedded {
+  background-color: var(--theme-article-view-solid-bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Keep sidebar visible but disable pointer events when article view is active */
+.app-container.article-view-active .sidebar {
+  pointer-events: none !important;
+}
+
+.app-container.article-view-active .main-area {
+  pointer-events: none !important;
+}
+
+.main-area {
+  flex: 1;
+}
+.app-deck-root.opml-drop-active {
+  outline: 1px dashed var(--theme-border-active);
+  outline-offset: -10px;
+}
+
+.opml-drop-overlay {
+  position: absolute;
+  inset: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--theme-border-active);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--theme-primary-light) 60%, transparent);
+  z-index: 5;
+  pointer-events: none;
+}
+
+.opml-drop-overlay-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--theme-text-primary);
+}

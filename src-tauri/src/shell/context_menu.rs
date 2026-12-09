@@ -201,12 +201,7 @@ fn menu_error(error: tauri::Error) -> String {
 async fn download_image_to_file(url: &str) -> Result<(), String> {
     validate_download_url(url)?;
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|error| format!("Failed to create HTTP client: {error}"))?;
-
-    let response = client
+    let response = crate::net::shared_http_client()?
         .get(url)
         .send()
         .await
@@ -219,12 +214,6 @@ async fn download_image_to_file(url: &str) -> Result<(), String> {
         ));
     }
 
-    if let Some(content_length) = response.content_length() {
-        if content_length > MAX_IMAGE_DOWNLOAD_BYTES {
-            return Err("Image is too large to download.".to_string());
-        }
-    }
-
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -232,14 +221,12 @@ async fn download_image_to_file(url: &str) -> Result<(), String> {
         .unwrap_or_default()
         .to_string();
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Failed to read downloaded image: {error}"))?;
-
-    if bytes.len() as u64 > MAX_IMAGE_DOWNLOAD_BYTES {
-        return Err("Image is too large to download.".to_string());
-    }
+    let bytes = crate::net::read_capped_body(
+        response,
+        MAX_IMAGE_DOWNLOAD_BYTES,
+        "Image is too large to download.",
+    )
+    .await?;
 
     let default_name = default_download_file_name(url, &content_type);
     let dialog = rfd::FileDialog::new()

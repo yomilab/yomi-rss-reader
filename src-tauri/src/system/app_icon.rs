@@ -6,7 +6,9 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
 };
-use tauri::{image::Image, AppHandle, Manager, State};
+#[cfg(not(target_os = "macos"))]
+use tauri::image::Image;
+use tauri::{AppHandle, Manager, State};
 
 const APP_ICON_STATE_FILE: &str = "app-icon-state.json";
 const CUSTOM_ICON_BASENAME: &str = "custom-app-icon";
@@ -393,12 +395,8 @@ fn validate_icon_extension(source_path: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn apply_runtime_icon(app: &AppHandle, icon_path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        apply_macos_application_icon(app, icon_path)?;
-    }
-
     let extension = icon_path
         .extension()
         .and_then(|value| value.to_str())
@@ -431,7 +429,7 @@ fn apply_runtime_icon(app: &AppHandle, icon_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_application_icon(app: &AppHandle, icon_path: &Path) -> Result<(), String> {
+fn apply_runtime_icon(app: &AppHandle, icon_path: &Path) -> Result<(), String> {
     use objc2::{AllocAnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
@@ -510,6 +508,33 @@ mod tests {
         for icon in icons {
             let icon = icon.as_str().expect("bundle.icon entries should be paths");
             assert!(icon.starts_with(&format!("{folder}/")), "{icon} should come from {folder}");
+        }
+    }
+
+    #[test]
+    fn bundle_resources_include_exactly_the_six_runtime_icons() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json"))
+            .expect("tauri.conf.json should parse");
+        let resources = conf["bundle"]["resources"]
+            .as_object()
+            .expect("bundle.resources should map each runtime icon");
+        let expected = [
+            (SystemAppIconVariant::Light, "icons/icon.png"),
+            (SystemAppIconVariant::Dark, "icons-dark/icon.png"),
+            (SystemAppIconVariant::Ripple, "icons-ripple/icon.png"),
+            (SystemAppIconVariant::RippleDark, "icons-ripple-dark/icon.png"),
+            (SystemAppIconVariant::Circle, "icons-circle/icon.png"),
+            (SystemAppIconVariant::CircleDark, "icons-circle-dark/icon.png"),
+        ];
+
+        assert_eq!(resources.len(), expected.len());
+        for (variant, path) in expected {
+            assert_eq!(
+                format!("{}/{}", built_in_icon_folder(variant), super::RUNTIME_ICON_FILE_NAME),
+                path
+            );
+            assert_eq!(resources.get(path).and_then(serde_json::Value::as_str), Some(path));
+            assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path).is_file());
         }
     }
 

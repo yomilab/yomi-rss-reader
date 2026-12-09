@@ -14,3 +14,10 @@ declare module '*.png' {
 }
 
 declare module 'lite-youtube-embed/src/lite-yt-embed.js';
+
+declare module 'prismjs/components/prism-core' {
+  import * as Prism from 'prismjs';
+  export default Prism;
+}
+
+declare module 'prismjs/components/prism-*' {}

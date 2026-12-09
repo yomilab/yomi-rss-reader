@@ -1,12 +1,42 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import type { Article } from '@/types/article';
+import { ARTICLE_VIEW_CLOSE_ANIMATION_MS } from '@/constants';
 
 const mocks = vi.hoisted(() => ({
   findSavedArticle: vi.fn(),
   saveArticle: vi.fn(),
   unsaveArticle: vi.fn(),
   updateSavedStatus: vi.fn(),
+  fetchAndParse: vi.fn(),
+  getFeedById: vi.fn(),
+  sanitizeHtml: vi.fn(),
+  articleProbe: vi.fn(),
+  preprocessBody: vi.fn(),
+  article: undefined as Article | undefined,
+  overlay: {
+    activeArticleHash: null as string | null,
+    articleOpenTrigger: 0,
+    articleCloseRequest: 0,
+    articleViewOverlayPhase: 'closed',
+    requestCloseArticle: vi.fn(),
+    completeArticleClose: vi.fn(),
+  },
+}));
+
+vi.mock('@/contexts/FeedContext', () => ({
+  useFeedNavigation: () => ({ selectedSmartView: null }),
+  useFeedCollectionActions: () => ({ updateArticleInList: vi.fn() }),
+  useFeedOverlay: () => mocks.overlay,
+  useFeedArticleInList: () => mocks.article,
+}));
+
+vi.mock('@/services/articles/articleStyleSanitizer', () => ({
+  sanitizeArticleHtmlStyles: mocks.sanitizeHtml,
+}));
+
+vi.mock('@/services/articles/articleContentProcessingService', () => ({
+  articleContentProcessingService: { startPreprocessTask: mocks.preprocessBody, clearCache: vi.fn() },
 }));
 
 vi.mock('@tauri-apps/api/window', () => ({
@@ -32,14 +62,14 @@ vi.mock('@/services/articles/articlesManager', () => ({
 
 vi.mock('@/services/feeds/feedsManager', () => ({
   feedsManager: {
-    getFeedById: vi.fn().mockResolvedValue(null),
+    getFeedById: mocks.getFeedById,
     updateFeed: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
 vi.mock('@/services/articles/readerModeService', () => ({
   readerModeService: {
-    fetchAndParse: vi.fn().mockResolvedValue({ success: false, resourceType: 'html', content: null }),
+    fetchAndParse: mocks.fetchAndParse,
   },
 }));
 
@@ -70,7 +100,7 @@ vi.mock('@/components/common/ArticlePdf', () => ({
 }));
 
 vi.mock('@/hooks/useE2eArticleViewProbes', () => ({
-  useE2eArticleViewProbes: () => ({ onPdfFirstPageRendered: vi.fn() }),
+  useE2eArticleViewProbes: mocks.articleProbe,
 }));
 
 vi.mock('@/components/MainArea/hooks/useArticleViewPerformanceMetrics', () => ({
@@ -121,11 +151,21 @@ describe('ArticleView handleSaveArticle article-switch race', () => {
     mocks.findSavedArticle.mockResolvedValue(null);
     mocks.updateSavedStatus.mockResolvedValue(undefined);
     mocks.unsaveArticle.mockResolvedValue(undefined);
+    mocks.getFeedById.mockResolvedValue(null);
+    mocks.fetchAndParse.mockResolvedValue({ success: false, resourceType: 'html', content: null });
+    mocks.sanitizeHtml.mockImplementation((html: string) => html);
+    mocks.articleProbe.mockReturnValue({ onPdfFirstPageRendered: vi.fn() });
+    mocks.preprocessBody.mockImplementation(async ({ html }) => ({
+      promise: Promise.resolve({ html }),
+      cancel: vi.fn().mockResolvedValue(undefined),
+    }));
   });
 
   afterEach(() => {
     cleanup();
     document.body.innerHTML = '';
+    vi.clearAllMocks();
+    vi.useRealTimers();
   });
 
   it('completes the save but does not mark the newly shown article as saved', async () => {
@@ -173,5 +213,51 @@ describe('ArticleView handleSaveArticle article-switch race', () => {
 
     expect(saveButtonAction(container)).toBe('unsave-article');
     expect(getRobustnessSnapshot().counters['ui.saveRaceViewUpdateSkipped']).toBeUndefined();
+  });
+
+  it('sanitizes each body revision once and reuses processed HTML through save and scroll updates', async () => {
+    mocks.saveArticle.mockResolvedValue({ id: 'saved-a' });
+    const article = makeArticle('hash-a');
+    const { container, rerender } = render(<ArticleView article={article} standalone />);
+    await flush();
+    expect(mocks.sanitizeHtml).toHaveBeenCalledExactlyOnceWith(article.content);
+
+    fireEvent.keyDown(window, { key: 's', bubbles: true, cancelable: true });
+    await flush();
+    expect(saveButtonAction(container)).toBe('unsave-article');
+    const scroll = container.querySelector<HTMLElement>('.article-view-scroll')!;
+    scroll.scrollTop = 50;
+    fireEvent.scroll(scroll);
+    expect(mocks.sanitizeHtml).toHaveBeenCalledTimes(1);
+    expect(mocks.preprocessBody).toHaveBeenCalledTimes(1);
+
+    const revision = { ...article, content: article.content.replace('Body', 'Text') };
+    rerender(<ArticleView article={revision} standalone />);
+    await flush();
+    expect(mocks.sanitizeHtml.mock.calls).toEqual([[article.content], [revision.content]]);
+    expect(mocks.preprocessBody).toHaveBeenCalledTimes(2);
+  });
+
+  it('releases the embedded reader body when the deck finishes closing', async () => {
+    vi.useFakeTimers();
+    const article = makeArticle('embedded');
+    mocks.article = article;
+    Object.assign(mocks.overlay, {
+      activeArticleHash: article.hash,
+      articleOpenTrigger: 1,
+      articleViewOverlayPhase: 'open',
+    });
+    mocks.getFeedById.mockResolvedValue({ readerModeEnabled: true });
+    const readerContent = { content: '<p>Reader content</p>', textContent: 'Reader content', title: article.title, length: 14, excerpt: '' };
+    mocks.fetchAndParse.mockResolvedValue({ success: true, content: readerContent });
+    const { rerender } = render(<ArticleView deckOpen />);
+    await flush();
+    expect(mocks.articleProbe).toHaveBeenLastCalledWith(expect.objectContaining({ readerContent }));
+
+    Object.assign(mocks.overlay, { articleCloseRequest: 1, articleViewOverlayPhase: 'closing' });
+    rerender(<ArticleView deckOpen={false} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(ARTICLE_VIEW_CLOSE_ANIMATION_MS); });
+    expect(mocks.overlay.completeArticleClose).toHaveBeenCalledTimes(1);
+    expect(mocks.articleProbe).toHaveBeenLastCalledWith(expect.objectContaining({ articleToShow: null, readerContent: null }));
   });
 });

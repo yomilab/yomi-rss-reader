@@ -7,24 +7,17 @@ import { SidebarWidgets } from './SidebarWidgets';
 import { BottomWidget } from './BottomWidget';
 import { SectionTitle, type SidebarSectionId } from './SectionTitle';
 import { settingsManager } from '@/services/settings';
-import { useFeedUI } from '@/contexts/FeedContext';
-import { getAllFeedMetadataCached } from '@/services/feeds/feedMetadataCache';
 import { isOpenAddFeedShortcut, keybindingService } from '@/services/shortcuts/shortcutService';
-import { useFeedRefreshActivity } from '@/hooks/useFeedRefreshActivity';
-import { isInteractiveStationRefreshInProgress } from '@/services/feeds/feedRefreshActivity';
-import { useUserMessageChannel } from '@/hooks/useUserMessageChannel';
-import { SIDEBAR_INDICATOR_CHANNEL } from '@/services/ui/sidebarIndicatorService';
-import { beginLayoutColumnResize, endLayoutColumnResize } from '@/services/ui/layoutColumnResize';
+import { useLayoutColumnResize } from '@/hooks/useLayoutColumnResize';
 import { startWindowDrag } from '@/services/ui/windowDrag';
 import { abortSidebarListDrag } from './sidebarListDrag';
 import { resolveHoveredSidebarSection } from './sidebarSectionHover';
-import { SidebarSyncIndicator } from './SidebarSyncIndicator';
+import { SidebarSyncStatus } from './SidebarSyncIndicator';
 import { handleSidebarNavKeyDown } from './sidebarKeyboardNav';
 import { SidebarGlideHighlight } from './SidebarGlideHighlight';
 import './Sidebar.css';
 
-const MIN_SIDEBAR_WIDTH = 250;
-const MAX_SIDEBAR_WIDTH = 600;
+const persistSidebarWidth = (width: number) => settingsManager.setSidebarWidth(width);
 
 const SidebarSection: React.FC<{
   sectionId: SidebarSectionId;
@@ -46,128 +39,23 @@ const SidebarSection: React.FC<{
 
 export { formatFeedRefreshStatus, type FeedRefreshStatusInput } from './SidebarSyncIndicator';
 
-export const Sidebar: React.FC = () => {
+export const Sidebar = React.memo(function Sidebar() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(300);
   const [sidebarLibrary, setSidebarLibrary] = useState({ title: 'Library', visible: true });
   const [libraryExpanded, setLibraryExpanded] = useState(true);
   const [stationsExpanded, setStationsExpanded] = useState(true);
   const [hoveredSection, setHoveredSection] = useState<SidebarSectionId | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
-  const [lastSyncTime, setLastSyncTime] = useState<Date | null>(null);
-  const [showSyncing, setShowSyncing] = useState(false);
   const sidebarRef = useRef<HTMLElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
-  const syncStartTimeRef = useRef<number | null>(null);
-  const syncTimeoutRef = useRef<number | null>(null);
-  const { totalFeeds, feedLibraryVersion } = useFeedUI();
-  const refreshActivity = useFeedRefreshActivity();
-  const {
-    displayFeedCount,
-    isAnyFeedRefreshing,
-    isBackgroundFeedRefreshing,
-    interactiveRefreshScopeTotal,
-    interactiveRefreshCompleted,
-    interactiveRefreshScopeKind,
-    interactiveRefreshScopeLabel,
-  } = refreshActivity;
-  const stationRefreshInProgress = isInteractiveStationRefreshInProgress(refreshActivity);
-  const sidebarIndicatorText = useUserMessageChannel(SIDEBAR_INDICATOR_CHANNEL);
-  const exportProgressText = useUserMessageChannel('export-progress');
-
-  const MIN_SYNC_DURATION = 500; // minimum syncing display time in ms
-
-  // Handle syncing state with minimum display duration
-  useEffect(() => {
-    if (isAnyFeedRefreshing && totalFeeds > 0) {
-      // Start syncing - record start time and show syncing immediately
-      syncStartTimeRef.current = Date.now();
-      setShowSyncing(true);
-
-      // Clear any pending timeout
-      if (syncTimeoutRef.current) {
-        window.clearTimeout(syncTimeoutRef.current);
-        syncTimeoutRef.current = null;
-      }
-    } else {
-      // Syncing finished - ensure minimum display duration
-      if (syncStartTimeRef.current) {
-        const elapsed = Date.now() - syncStartTimeRef.current;
-        const remaining = Math.max(0, MIN_SYNC_DURATION - elapsed);
-
-        syncTimeoutRef.current = window.setTimeout(() => {
-          setShowSyncing(false);
-          syncStartTimeRef.current = null;
-        }, remaining);
-      } else {
-        setShowSyncing(false);
-      }
-    }
-  }, [isAnyFeedRefreshing, totalFeeds, feedLibraryVersion]);
-
-  // Cleanup timeout on unmount
-  useEffect(() => {
-    return () => {
-      if (syncTimeoutRef.current) {
-        window.clearTimeout(syncTimeoutRef.current);
-      }
-    };
-  }, []);
-
-  // Reload the displayed sync time when scheduler-driven library updates land,
-  // even if no visible loading state changed during a background cycle.
-  useEffect(() => {
-    if (totalFeeds === 0) {
-      setLastSyncTime(null);
-      return;
-    }
-
-    let cancelled = false;
-    const loadLastSyncTime = async () => {
-      try {
-        const feeds = await getAllFeedMetadataCached();
-        if (cancelled) {
-          return;
-        }
-        if (feeds.length === 0) {
-          setLastSyncTime(null);
-          return;
-        }
-        const lastFetched = feeds
-          .map((feed) => feed.lastFetched ? new Date(feed.lastFetched) : null)
-          .filter((date): date is Date => date !== null)
-          .sort((left, right) => right.getTime() - left.getTime())[0];
-
-        setLastSyncTime((prevTime) => {
-          if (!lastFetched && !prevTime) return null;
-          if (!lastFetched || !prevTime) return lastFetched || null;
-          if (lastFetched.getTime() === prevTime.getTime()) return prevTime;
-          return lastFetched;
-        });
-      } catch (error) {
-        console.error('Error loading last sync time:', error);
-      }
-    };
-
-    const run = () => {
-      if (!cancelled) {
-        void loadLastSyncTime();
-      }
-    };
-    const idleId = typeof window.requestIdleCallback === 'function'
-      ? window.requestIdleCallback(run, { timeout: 200 })
-      : window.setTimeout(run, 0);
-
-    return () => {
-      cancelled = true;
-      if (typeof window.cancelIdleCallback === 'function') {
-        window.cancelIdleCallback(idleId as number);
-      } else {
-        window.clearTimeout(idleId);
-      }
-    };
-  }, [feedLibraryVersion, totalFeeds]);
+  const { isDragging, handleBorderMouseDown } = useLayoutColumnResize({
+    elementRef: sidebarRef,
+    owner: 'sidebar',
+    width: sidebarWidth,
+    setWidth: setSidebarWidth,
+    persistWidth: persistSidebarWidth,
+  });
 
   // Keyboard shortcut: Cmd+N to open add feed modal
   useEffect(() => {
@@ -216,62 +104,8 @@ export const Sidebar: React.FC = () => {
     loadSettings();
   }, []);
 
-  // Handle mouse move while dragging
-  useEffect(() => {
-    if (!isDragging) return;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      e.preventDefault();
-      if (!sidebarRef.current) return;
-
-      const sidebarRect = sidebarRef.current.getBoundingClientRect();
-      const newWidth = e.clientX - sidebarRect.left;
-
-      // Constrain width between min and max
-      const constrainedWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, newWidth));
-      setSidebarWidth(constrainedWidth);
-    };
-
-    const handleMouseUp = async () => {
-      setIsDragging(false);
-      endLayoutColumnResize('sidebar');
-      // Save width to settings when drag ends
-      try {
-        await settingsManager.setSidebarWidth(sidebarWidth);
-      } catch (error) {
-        console.error('Error saving sidebar width to settings:', error);
-      }
-    };
-
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
-
-    return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, [isDragging, sidebarWidth]);
-
-  const handleOpenAddModal = () => {
-    setShowAddModal(true);
-  };
-
-  const handleCloseAddModal = () => {
-    setShowAddModal(false);
-  };
-
-  useEffect(() => {
-    return () => {
-      endLayoutColumnResize('sidebar');
-    };
-  }, []);
-
-  const handleBorderMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!beginLayoutColumnResize(event, 'sidebar')) {
-      return;
-    }
-    setIsDragging(true);
-  };
+  const handleOpenAddModal = useCallback(() => setShowAddModal(true), []);
+  const handleCloseAddModal = useCallback(() => setShowAddModal(false), []);
 
   const isInteractiveDragBlockTarget = (target: EventTarget | null): boolean =>
     target instanceof Element
@@ -475,23 +309,9 @@ export const Sidebar: React.FC = () => {
 
         {/* Settings stack + independent SyncIndicator share this bottom row. */}
         <BottomWidget>
-          <SidebarSyncIndicator
-            sidebarIndicatorText={sidebarIndicatorText}
-            exportProgressText={exportProgressText}
-            displayFeedCount={displayFeedCount}
-            isBackgroundFeedRefreshing={isBackgroundFeedRefreshing}
-            interactiveRefreshScopeTotal={interactiveRefreshScopeTotal}
-            interactiveRefreshCompleted={interactiveRefreshCompleted}
-            interactiveRefreshScopeKind={interactiveRefreshScopeKind}
-            interactiveRefreshScopeLabel={interactiveRefreshScopeLabel}
-            isAnyFeedRefreshing={isAnyFeedRefreshing}
-            stationRefreshInProgress={stationRefreshInProgress}
-            showSyncing={showSyncing}
-            totalFeeds={totalFeeds}
-            lastSyncTime={lastSyncTime}
-          />
+          <SidebarSyncStatus />
         </BottomWidget>
       </div>
     </aside>
   );
-};
+});

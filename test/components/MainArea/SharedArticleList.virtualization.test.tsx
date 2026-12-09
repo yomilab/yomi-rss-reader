@@ -12,6 +12,7 @@ const mockSelectArticle = vi.fn();
 const mockSetActiveArticle = vi.fn();
 let mockArticlesTotalCount = 100;
 let mockActiveArticleHash: string | null = null;
+let mockSwapRows = false;
 const mockSearchState = {
   searchQuery: '',
   debouncedSearchQuery: '',
@@ -19,21 +20,24 @@ const mockSearchState = {
 };
 
 vi.mock('@/contexts/FeedContext', () => {
-  const mockArticles = () => Array.from({ length: 100 }, (_, index) => ({
-    hash: `hash-${index}`,
-    title: `Article ${index}`,
-    description: `Description ${index}`,
-    content: `Content ${index}`,
-    fetchedDate: '2026-02-25T00:00:00.000Z',
-    feedId: 'feed-1',
-    feedUrl: 'https://example.com/rss.xml',
-    read: false,
-    starred: false,
-    saved: false,
-    feedTitle: 'Feed',
-    publishedDate: '2026-02-25T00:00:00.000Z',
-    feedFaviconHasTransparency: false,
-  }));
+  const mockArticles = () => Array.from({ length: 100 }, (_, position) => {
+    const index = mockSwapRows && (position === 31 || position === 32) ? 63 - position : position;
+    return {
+      hash: `hash-${index}`,
+      title: `Article ${index}`,
+      description: `Description ${index}`,
+      content: `Content ${index}`,
+      fetchedDate: '2026-02-25T00:00:00.000Z',
+      feedId: 'feed-1',
+      feedUrl: 'https://example.com/rss.xml',
+      read: false,
+      starred: false,
+      saved: false,
+      feedTitle: 'Feed',
+      publishedDate: '2026-02-25T00:00:00.000Z',
+      feedFaviconHasTransparency: false,
+    };
+  });
 
   return {
     useFeedNavigation: (): unknown => ({
@@ -154,6 +158,7 @@ describe('SharedArticleList virtualization', () => {
     mockSearchState.isSearchOpen = false;
     mockArticlesTotalCount = 100;
     mockActiveArticleHash = null;
+    mockSwapRows = false;
     mockSearchCurrentSource.mockClear();
     mockClearArticleListSearch.mockClear();
   });
@@ -213,6 +218,44 @@ describe('SharedArticleList virtualization', () => {
     }));
     expect(getAllByTestId('mock-article-row')).toHaveLength(5);
     expect(queryByText('Article 50')).not.toBeInTheDocument();
+  });
+
+  it('preserves the real measurement cache across scroll and unchanged keys, then invalidates a middle reorder', async () => {
+    const { Virtualizer } = await vi.importActual<typeof import('@tanstack/react-virtual')>('@tanstack/react-virtual');
+    mockUseVirtualizer.mockReturnValue(makeVirtualizerMock());
+    const { container, rerender } = renderSharedArticleList();
+    const latestOptions = () => mockUseVirtualizer.mock.calls.at(-1)![0];
+    const initialOptions = latestOptions();
+    const estimateSize = vi.fn(() => 112);
+    const options = () => ({
+      ...latestOptions(),
+      getScrollElement: () => null,
+      estimateSize,
+      scrollToFn: vi.fn(),
+      observeElementOffset: vi.fn(),
+      observeElementRect: vi.fn(),
+    });
+    const realVirtualizer = new Virtualizer(options());
+    realVirtualizer.getTotalSize();
+    expect(estimateSize).toHaveBeenCalledTimes(100);
+    estimateSize.mockClear();
+
+    fireEvent.scroll(container.querySelector('.article-list-items')!);
+    mockSearchState.searchQuery = 'same keys';
+    rerender(<SharedArticleList variant="common" />);
+    expect(latestOptions().getItemKey).toBe(initialOptions.getItemKey);
+    realVirtualizer.setOptions(options());
+    realVirtualizer.getTotalSize();
+    expect(estimateSize).not.toHaveBeenCalled();
+
+    mockSwapRows = true;
+    mockSearchState.searchQuery = 'reordered keys';
+    rerender(<SharedArticleList variant="common" />);
+    realVirtualizer.setOptions(options());
+    realVirtualizer.getTotalSize();
+    expect(estimateSize).toHaveBeenCalled();
+    expect(realVirtualizer.measurementsCache[31].key).toBe('hash-32');
+    expect(realVirtualizer.measurementsCache[32].key).toBe('hash-31');
   });
 
   it('pauses bottom pagination while search input is waiting for debounce', () => {

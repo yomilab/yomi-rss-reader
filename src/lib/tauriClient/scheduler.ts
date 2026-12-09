@@ -1,4 +1,4 @@
-import type { SchedulerContract } from "./contracts";
+import type { SchedulerContract, SchedulerRunPlan } from "./contracts";
 import { invokeCommand, invokeContract } from "./core";
 
 export async function start(
@@ -23,6 +23,12 @@ export async function createRunPlan(
   return invokeContract<SchedulerContract["createRunPlan"]>("scheduler_create_run_plan", request);
 }
 
+export function previewNativeCycle(
+  request: SchedulerContract["previewNativeCycle"]["request"] & { execute?: false },
+): Promise<SchedulerContract["previewNativeCycle"]["response"] & { plan: SchedulerRunPlan }>;
+export function previewNativeCycle(
+  request: SchedulerContract["previewNativeCycle"]["request"],
+): Promise<SchedulerContract["previewNativeCycle"]["response"]>;
 export async function previewNativeCycle(
   request: SchedulerContract["previewNativeCycle"]["request"],
 ): Promise<SchedulerContract["previewNativeCycle"]["response"]> {

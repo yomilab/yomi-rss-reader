@@ -16,6 +16,8 @@ import { feedNetworkDataResult } from '../helpers/feedNetworkFetchMock';
 import { clearFeedMetadataCacheForTests } from '@/services/feeds/feedMetadataCache';
 import { clearTagFeedIdsCacheForTests } from '@/services/tags/tagFeedIdsCache';
 import { logger } from '@/services/logger';
+import { feedLibraryMutationBus } from '@/services/ui/feedLibraryMutationBus';
+import { sourceSelectionBus } from '@/services/feeds/sourceSelectionBus';
 import {
   getRobustnessSnapshot,
   resetRobustnessMetricsForTests,
@@ -622,8 +624,9 @@ describe('FeedContext selectTag', () => {
       void latestContext!.refreshFeed();
     });
 
-    expect(feedsFetcher.fetchFeedNetworkWithCache).toHaveBeenCalledTimes(1);
-
+    // Cmd+R aborts the switch fetch, and the burst schedules one replacement.
+    const firstSignal = vi.mocked(feedsFetcher.fetchFeedNetworkWithCache).mock.calls[0][1]?.signal;
+    expect(firstSignal?.aborted).toBe(true);
     firstFetchDeferred.resolve(feedNetworkDataResult());
     await act(async () => {
       await Promise.resolve();
@@ -632,14 +635,13 @@ describe('FeedContext selectTag', () => {
     await waitForExpectation(() => {
       expect(feedsFetcher.fetchFeedNetworkWithCache).toHaveBeenCalledTimes(2);
     });
-
     secondFetchDeferred.resolve(feedNetworkDataResult());
     await waitForExpectation(() => {
       expect(feedsFetcher.fetchFeedNetworkWithCache).toHaveBeenCalledTimes(2);
     });
   });
 
-  it('records a failed station fetch and backs off on a same-station re-click', async () => {
+  it('records a failed station fetch and uses the committed backoff on an immediate re-click', async () => {
     const failedFeed = {
       id: 'feed-a',
       url: 'https://a.example.com',
@@ -650,8 +652,12 @@ describe('FeedContext selectTag', () => {
     };
 
     (tagsManager.getFeedsByTag as vi.Mock).mockResolvedValue(['feed-a']);
-    (feedStore.getAll as vi.Mock).mockResolvedValue([stationFeed('feed-a')]);
-    (feedsManager.getFeedById as vi.Mock).mockResolvedValue(failedFeed);
+    (feedStore.getAll as vi.Mock).mockImplementation(async () => [stationFeed('feed-a', failedFeed)]);
+    (feedsManager.getFeedById as vi.Mock).mockImplementation(async () => ({ ...failedFeed }));
+    (feedsManager.updateFeed as vi.Mock).mockImplementation(async (_id, updates) => {
+      Object.assign(failedFeed, updates);
+      return { ...failedFeed };
+    });
     (feedsFetcher.fetchFeedNetworkWithCache as vi.Mock).mockRejectedValueOnce(new Error('timeout'));
     (articleStore.query as vi.Mock).mockResolvedValue({ articles: [], total: 0 });
 
@@ -676,11 +682,17 @@ describe('FeedContext selectTag', () => {
       }));
     });
 
-    await act(async () => {
-      await latestContext!.selectTag('A');
+    const settled = vi.fn();
+    const unsubscribe = sourceSelectionBus.subscribe((event) => {
+      if (event.type === 'source-refresh-settled') settled();
     });
-
-    expect(feedsFetcher.fetchFeedNetworkWithCache).toHaveBeenCalledTimes(1);
+    try {
+      await act(async () => { await latestContext!.selectTag('A'); });
+      await waitForExpectation(() => expect(settled).toHaveBeenCalled());
+      expect(feedsFetcher.fetchFeedNetworkWithCache).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
   });
 
   it('retries feeds in failure backoff when switching to a different station', async () => {
@@ -779,56 +791,65 @@ describe('FeedContext selectTag', () => {
     });
   });
 
-  it('reconciles the station list after refresh even when no feeds insert articles', async () => {
+  it.each([false, true])('reconciles the station list after refresh even when no feeds insert articles (first page pending: %s)', async (firstPagePending) => {
     const feedA = { id: 'feed-a', url: 'https://a.example.com', title: 'Feed A', lastFetched: new Date(0) };
     const cachedArticles = [createArticle('hash-a1', 'feed-a')];
-    // A newer article that a background cycle wrote to the DB while the cached
-    // snapshot was stale. The Phase B foreground refresh inserts 0 (feeds
-    // already current), but the list must still pick up this DB row.
     const freshArticles = [
       { ...createArticle('hash-a2', 'feed-a'), publishedDate: '2026-02-26T00:00:00.000Z' },
       cachedArticles[0],
     ];
+    const firstPage = createDeferred<Awaited<ReturnType<typeof articleStore.query>>>();
+    const network = createDeferred<ReturnType<typeof feedNetworkDataResult>>();
+    let committedArticles = cachedArticles;
 
     (tagsManager.getFeedsByTag as vi.Mock).mockResolvedValue(['feed-a']);
     (feedsManager.getFeedById as vi.Mock).mockResolvedValue(feedA);
     (feedStore.getAll as vi.Mock).mockResolvedValue([stationFeed('feed-a')]);
-    (feedsFetcher.fetchFeedNetworkWithCache as vi.Mock).mockResolvedValue(feedNetworkDataResult());
-    (convertFeedItemsToArticles as vi.Mock).mockResolvedValue([]);
-    (articleStore.store as vi.Mock).mockResolvedValue(0);
-    let queryCallCount = 0;
-    (articleStore.query as vi.Mock).mockImplementation((query: any) => {
-      queryCallCount += 1;
-      // First call: Phase A sqlite (cached snapshot). Subsequent calls: Phase B
-      // reconcile, which must surface the newer DB row.
-      if (queryCallCount === 1) {
-        return Promise.resolve({ articles: cachedArticles, total: cachedArticles.length });
+    vi.mocked(feedsFetcher.fetchFeedNetworkWithCache).mockReturnValueOnce(network.promise);
+    vi.mocked(convertFeedItemsToArticles).mockResolvedValue([]);
+    vi.mocked(articleStore.query)
+      .mockReturnValueOnce(firstPage.promise)
+      .mockImplementation(async (query) => ({
+        articles: query.countOnly ? [] : committedArticles,
+        total: committedArticles.length,
+      }));
+
+    const publishSettled = vi.spyOn(sourceSelectionBus, 'publishRefreshSettled');
+    try {
+      await act(async () => {
+        root.render(<FeedProvider><Probe /></FeedProvider>);
+      });
+      await act(async () => { void latestContext!.selectTag('A'); });
+      await waitForExpectation(() => {
+        expect(articleStore.query).toHaveBeenCalledWith(expect.objectContaining({ tagName: 'A', includeTotal: false }));
+        expect(feedsFetcher.fetchFeedNetworkWithCache).toHaveBeenCalledTimes(1);
+      });
+
+      const resolveFirstPage = () => firstPage.resolve({ articles: cachedArticles, total: 0, hasMore: false });
+      if (!firstPagePending) {
+        await act(async () => { resolveFirstPage(); });
+        expect(latestContext!.articles.map((article) => article.hash)).toEqual(['hash-a1']);
+        expect(latestContext!.articlesTotalKnown).toBe(true);
       }
-      return Promise.resolve({ articles: freshArticles, total: freshArticles.length });
-    });
 
-    act(() => {
-      root.render(
-        <FeedProvider>
-          <Probe />
-        </FeedProvider>
-      );
-    });
+      // An independent writer commits a row after the first page was read.
+      await act(async () => {
+        committedArticles = freshArticles;
+        network.resolve(feedNetworkDataResult());
+      });
+      await waitForExpectation(() => expect(publishSettled).toHaveBeenCalledWith(expect.any(Number), 'tag:A', 0));
 
-    await waitForExpectation(() => expect(latestContext).not.toBeNull());
+      if (firstPagePending) {
+        expect(articleStore.query).toHaveBeenCalledTimes(1);
+        await act(async () => { resolveFirstPage(); });
+      }
 
-    await act(async () => {
-      void latestContext!.selectTag('A');
-    });
-
-    await waitForExpectation(() => {
+      expect(articleStore.query).toHaveBeenCalledTimes(2);
       expect(latestContext!.articles.map((article) => article.hash)).toEqual(['hash-a2', 'hash-a1']);
-    });
-
-    // Phase A sqlite publish + Phase B reconcile both ran. The old code skipped
-    // the Phase B reconcile on 0 inserts (query called once); the fix always
-    // reconciles, so query is called more than once and the newer DB row surfaces.
-    expect(articleStore.query.mock.calls.length).toBeGreaterThan(1);
+      expect(latestContext!.articlesTotalCount).toBe(2);
+    } finally {
+      publishSettled.mockRestore();
+    }
   });
 
   it('requests article close through the shared close lifecycle when switching stations', async () => {
@@ -1780,6 +1801,35 @@ describe('FeedContext selectTag', () => {
       expect(robustnessCount('frameYield.timeout')).toBeUndefined();
     });
 
+    it('wakes a station refresh at scroll idle with a single readiness deadline', async () => {
+      await renderProvider();
+      await act(async () => { void latestContext!.selectTag('News'); });
+      await waitForExpectation(() => expect(latestContext!.isLoadingArticles).toBe(false));
+      const refresh = vi.mocked(nativeFeedRefresh.runNativeFeedRefresh);
+      refresh.mockClear();
+      const timeout = vi.spyOn(window, 'setTimeout');
+
+      try {
+        await act(async () => {
+          latestContext!.syncArticleListViewport({ isSearchActive: false, isAtTop: false, anchorHash: null, isScrolling: true });
+          void latestContext!.selectTag('News');
+        });
+        expect(refresh).not.toHaveBeenCalled();
+        expect(timeout.mock.calls.filter(([, delay]) => delay === 500)).toHaveLength(1);
+
+        expect(timeout.mock.calls.filter(([, delay]) => delay === 50)).toHaveLength(0);
+        const idleTimerIndex = timeout.mock.calls.findIndex(([, delay]) => delay === 450);
+        const finishScrolling = timeout.mock.calls[idleTimerIndex][0] as () => void;
+        window.clearTimeout(timeout.mock.results[idleTimerIndex].value);
+        await act(async () => { finishScrolling(); });
+        const foreground = refresh.mock.calls.filter(([request]) => request.activityKind === 'foreground');
+        expect(foreground).toHaveLength(1);
+        expect(foreground[0][0].feedIds).toEqual(['feed-news']);
+      } finally {
+        timeout.mockRestore();
+      }
+    });
+
     it('does not re-record a native single-feed refresh failure', async () => {
       await renderProvider();
 
@@ -1802,6 +1852,30 @@ describe('FeedContext selectTag', () => {
       });
       expect(failureWrites()).toEqual([]);
       expect(robustnessCount('feedContext.nativeFailureNotReRecorded')).toBe(1);
+    });
+
+    it('publishes counts from a native foreground feed refresh without recounting or writing refresh state', async () => {
+      const counts = { feedId: 'feed-news', articleCount: 31, unreadCount: 17 };
+      vi.mocked(nativeFeedRefresh.runNativeFeedRefresh).mockResolvedValue({
+        insertedArticles: 1,
+        feedResults: [{ ...counts, status: 'changed', insertedCount: 1 }],
+        insertedByFeedId: new Map([['feed-news', 1]]),
+      });
+      const publish = vi.spyOn(feedLibraryMutationBus, 'publishFeedsCountsUpdated');
+      try {
+        await renderProvider();
+        await act(async () => {
+          void latestContext!.selectFeed('feed-news', 'https://feed-news.example.com', 'feed-news', {
+            forceNetwork: true,
+          });
+        });
+        await waitForExpectation(() => expect(publish).toHaveBeenCalledWith([counts]));
+        expect(publish).toHaveBeenCalledTimes(1);
+        expect(articleStore.syncFeedCountsBatch).not.toHaveBeenCalled();
+        expect(feedsManager.updateFeed).not.toHaveBeenCalled();
+      } finally {
+        publish.mockRestore();
+      }
     });
   });
 
@@ -1871,8 +1945,8 @@ describe('FeedContext selectTag', () => {
       let countQueries = 0;
       (tagsManager.getFeedsByTag as vi.Mock).mockResolvedValue(['feed-a']);
       (feedStore.getAll as vi.Mock).mockResolvedValue([stationFeed('feed-a', { lastFetched: new Date() })]);
-      (articleStore.query as vi.Mock).mockImplementation((query: { includeTotal?: boolean; limit?: number }) => {
-        if (query.includeTotal === true && query.limit === 1) {
+      (articleStore.query as vi.Mock).mockImplementation((query: { countOnly?: boolean }) => {
+        if (query.countOnly) {
           countQueries += 1;
           return Promise.reject(new Error('database is locked'));
         }
@@ -1898,8 +1972,8 @@ describe('FeedContext selectTag', () => {
       const failedCounts = countQueries;
 
       // A later idle flush (search exit here) retries the COUNT once.
-      (articleStore.query as vi.Mock).mockImplementation((query: { includeTotal?: boolean; limit?: number }) => {
-        if (query.includeTotal === true && query.limit === 1) {
+      (articleStore.query as vi.Mock).mockImplementation((query: { countOnly?: boolean }) => {
+        if (query.countOnly) {
           countQueries += 1;
           return Promise.resolve({ articles: [], total: 240 });
         }
@@ -1957,8 +2031,8 @@ describe('FeedContext selectTag', () => {
         expect(latestContext!.isLoadingArticles).toBe(false);
       }, 3000);
 
-      // Same-station re-click runs the foreground native refresh; its UI-budget
-      // frame yield must not wait on a frame that never comes.
+      expect(robustnessCount('paintGate.fallbackStart')).toBe(1);
+      // An idle same-station refresh can start as soon as it resolves the feed scope.
       await act(async () => {
         void latestContext!.selectTag('News');
       });
@@ -1968,9 +2042,7 @@ describe('FeedContext selectTag', () => {
           feedIds: ['feed-news'],
         }));
       }, 3000);
-      await waitForExpectation(() => {
-        expect(robustnessCount('frameYield.timeout')).toBeGreaterThanOrEqual(1);
-      }, 3000);
+      expect(robustnessCount('frameYield.timeout')).toBeUndefined();
     });
   });
 

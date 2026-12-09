@@ -104,7 +104,6 @@ vi.mock('@/services/logger', () => ({
 
 import {
   SOURCE_SELECTION_MIN_REFRESH_DELAY_MS,
-  advanceSourceSelectionRefreshSchedule,
 } from '@/services/feeds/sourceSelectionPaintGate';
 
 const waitForExpectation = async (
@@ -225,6 +224,8 @@ describe('FeedContext restore selection', () => {
   });
 
   it('restores cached station articles before deferring refresh work', async () => {
+    const frames: FrameRequestCallback[] = [];
+    const requestFrame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback));
     await act(async () => {
       root.render(
         <FeedProvider>
@@ -234,8 +235,8 @@ describe('FeedContext restore selection', () => {
     });
 
     await act(async () => {
-      advanceSourceSelectionRefreshSchedule(vi.advanceTimersByTime.bind(vi));
-      await Promise.resolve();
+      frames.shift()!(0);
+      frames.shift()!(16);
     });
 
     await waitForExpectation(() => {
@@ -248,11 +249,6 @@ describe('FeedContext restore selection', () => {
     expect(feedsFetcher.fetchFeed).not.toHaveBeenCalled();
 
     await act(async () => {
-      advanceSourceSelectionRefreshSchedule(vi.advanceTimersByTime.bind(vi));
-      await Promise.resolve();
-    });
-
-    await act(async () => {
       vi.advanceTimersByTime(SOURCE_SELECTION_MIN_REFRESH_DELAY_MS + 200);
       await Promise.resolve();
     });
@@ -260,6 +256,7 @@ describe('FeedContext restore selection', () => {
     await waitForExpectation(() => {
       expect(feedsManager.getFeedById).toHaveBeenCalledWith('feed-a');
     });
+    requestFrame.mockRestore();
   });
 
   it('restoreSelection.doesNotCallFeedStoreGetAllOrFeedsList', async () => {

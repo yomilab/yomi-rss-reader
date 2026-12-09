@@ -2,7 +2,8 @@ import { tauriClient } from "../lib/tauriClient";
 import type { ArticleRecord } from "../lib/tauriClient/contracts";
 import type { Article } from "../types/article";
 import type { ArticleQuery, ArticleQueryResult } from "../types/articleQuery";
-import { prepareArticleForList } from "../services/articles/articleListMemory";
+import { internListFeedMetadata, prepareArticleForList, slimArticleForList } from "../services/articles/articleListMemory";
+import { hydrateSidebarFavicons } from "../services/favicons/sidebarFaviconCache";
 import { normalizePublishedDate } from "../services/articles/publishedDateNormalizer";
 import { normalizeEnclosures } from "../services/articles/normalizeEnclosures";
 import { normalizeStoredDescription } from "../utils/htmlToPlainText";
@@ -13,6 +14,10 @@ type ArticleMetadata = Partial<Pick<
   | "summary"
   | "guid"
   | "previewImage"
+  | "leadImage"
+  | "audioUrl"
+  | "audioDuration"
+  | "audioMimeType"
   | "thumbnail"
   | "images"
   | "enclosures"
@@ -111,18 +116,43 @@ export async function query(q: ArticleQuery): Promise<ArticleQueryResult> {
     cursorDate: q.cursor?.effectiveDate ?? undefined,
     cursorHash: q.cursor?.hash,
     includeTotal: q.includeTotal,
+    countOnly: q.countOnly,
+    omitFeedFavicons: q.omitFeedFavicons,
     today: q.today,
   });
 
   const snippets = result.searchSnippets;
+  const feedEntries = Object.entries(result.feedMetaById ?? {});
+  const hydrated = q.omitFeedFavicons && feedEntries.length > 0
+    ? await hydrateSidebarFavicons(feedEntries.map(([id, feed]) => ({
+      id,
+      favicon: feed.favicon ?? undefined,
+      faviconStored: feed.faviconStored,
+    })))
+    : undefined;
+  const feedMetaById = new Map(feedEntries.map(([id, feed]) => [
+    id,
+    internListFeedMetadata(id, { ...feed, favicon: hydrated?.get(id)?.favicon ?? feed.favicon }),
+  ]));
   return {
-    articles: result.articles.map((record) => {
-      const article = recordToArticle(record, { now, forList: true });
+    articles: result.articles.map((record, index) => {
+      const article = recordToArticle(record, { now });
+      const feedMeta = feedMetaById.get(record.feedId);
+      const listSortDate = result.sortDates
+        ? result.sortDates[index]
+        : result.nextCursorHash === record.hash ? result.nextCursorDate : undefined;
       const searchSnippet = snippets?.[record.hash];
-      return searchSnippet ? { ...article, searchSnippet } : article;
+      const row = {
+        ...article,
+        ...feedMeta,
+        ...(listSortDate === undefined ? {} : { listSortDate }),
+        ...(searchSnippet ? { searchSnippet } : {}),
+      };
+      return result.feedMetaById ? slimArticleForList(row) : prepareArticleForList(row);
     }),
     total: result.total,
     cancelled: result.cancelled,
+    hasMore: result.hasMore,
   };
 }
 
@@ -240,6 +270,10 @@ function buildMetadata(article: Article): ArticleMetadata | null {
     "summary",
     "guid",
     "previewImage",
+    "leadImage",
+    "audioUrl",
+    "audioDuration",
+    "audioMimeType",
     "thumbnail",
     "images",
     "enclosures",
@@ -267,8 +301,15 @@ function normalizeMetadata(value: unknown): ArticleMetadata {
   }
 
   const metadata = { ...(value as ArticleMetadata) };
-  if ("enclosures" in metadata) {
-    metadata.enclosures = normalizeEnclosures(metadata.enclosures);
+  if (metadata.leadImage && !metadata.previewImage) {
+    metadata.previewImage = metadata.leadImage;
+  }
+  if ("enclosures" in metadata || metadata.audioUrl) {
+    metadata.enclosures = normalizeEnclosures(metadata.enclosures) ?? normalizeEnclosures([{
+      url: metadata.audioUrl,
+      type: metadata.audioMimeType,
+      duration: metadata.audioDuration,
+    }]);
   }
   return metadata;
 }

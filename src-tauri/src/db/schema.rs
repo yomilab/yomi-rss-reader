@@ -1,9 +1,9 @@
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// `PRAGMA user_version` target for one-time data repairs run after startup
 /// (see `db::run_data_repairs`). 1 = per-subscription feed count recount;
-/// 2 = `idx_saved_articles_link` for saved-import dedupe by link.
-pub const DATA_REPAIR_VERSION: i64 = 2;
+/// 2 = saved-import link index; 3 = remove duplicate article favicon copies.
+pub const DATA_REPAIR_VERSION: i64 = 3;
 
 /// Built by data repair v2 off the startup thread (one pass over
 /// `saved_articles`); `IF NOT EXISTS` keeps it idempotent.
@@ -36,7 +36,8 @@ pub const CREATE_TABLES: &str = r#"
     podcast_metadata_json TEXT,
     reader_mode_enabled INTEGER DEFAULT 0,
     etag            TEXT,
-    last_modified_header TEXT
+    last_modified_header TEXT,
+    last_body_hash TEXT
   );
 
   CREATE TABLE IF NOT EXISTS articles (
@@ -131,6 +132,15 @@ pub const CREATE_INDEXES: &str = r#"
   CREATE INDEX IF NOT EXISTS idx_article_feed_items_feed_date ON article_feed_items(feed_id, COALESCE(published_date, fetched_date) DESC, article_hash);
   CREATE INDEX IF NOT EXISTS idx_saved_articles_hash     ON saved_articles(article_hash);
   CREATE INDEX IF NOT EXISTS idx_saved_articles_date     ON saved_articles(saved_date DESC);
+"#;
+
+pub const CREATE_KEYSET_INDEXES: &str = r#"
+  CREATE INDEX IF NOT EXISTS idx_articles_effective_date_hash
+    ON articles(COALESCE(published_date, fetched_date) DESC, hash ASC);
+  CREATE INDEX IF NOT EXISTS idx_articles_unread_date_hash
+    ON articles(COALESCE(published_date, fetched_date) DESC, hash ASC) WHERE read = 0;
+  CREATE INDEX IF NOT EXISTS idx_saved_articles_date_id
+    ON saved_articles(saved_date DESC, id DESC);
 "#;
 
 /// Search index DDL: contentless FTS5 tables (the index only, no copy of the

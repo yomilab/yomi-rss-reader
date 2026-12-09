@@ -21,7 +21,7 @@ pub use feeds::{
     feeds_count, feeds_create, feeds_delete, feeds_delete_many, feeds_get, feeds_get_by_url,
     feeds_library_sidebar_snapshot, feeds_list, feeds_reorder_unstationed, feeds_update,
     feeds_update_article_count, feeds_update_last_fetched, feeds_update_unread_count,
-    get_feeds_by_ids, list_scheduler_feed_entries, update_feed, FeedUpdate, SchedulerFeedRow,
+    list_scheduler_feed_entries, SchedulerFeedRow,
 };
 use migrations::read_current_migration_version;
 pub use migrations::run_migrations;
@@ -76,6 +76,8 @@ const SEARCH_BACKFILL_PAUSE: Duration = Duration::from_millis(25);
 /// A failed batch (e.g. a full disk) is retried after a growing wait instead
 /// of stopping the backfill for the rest of the session.
 const SEARCH_BACKFILL_MAX_RETRIES: u32 = 6;
+const FAVICON_REPAIR_BATCH_SIZE: i64 = 1_000;
+const FAVICON_REPAIR_PAUSE: Duration = Duration::from_millis(15);
 
 /// Wait before retry number `failures` (1-based): 30 s doubling to a 10 min cap,
 /// or `None` once the retries are used up (the next launch resumes the cursor).
@@ -96,7 +98,7 @@ struct DbStateInner {
     search_epoch: AtomicU64,
     /// Dedicated read-only connection for assistant (MCP) requests so agent
     /// queries never queue behind the UI readers or live search.
-    assistant_reader: Mutex<Connection>,
+    assistant_reader: Mutex<Option<Connection>>,
     previous_shutdown_unclean: bool,
     retention: retention::RetentionStore,
 }
@@ -108,7 +110,10 @@ pub struct DbState {
 
 impl DbState {
     pub fn load(app: &AppHandle) -> Result<Self, String> {
-        let path = resolve_database_path(app)?;
+        Self::load_from_path(resolve_database_path(app)?)
+    }
+
+    fn load_from_path(path: PathBuf) -> Result<Self, String> {
         remove_orphaned_wal_sidecars(&path)?;
 
         // The dirty marker only survives a launch when the previous process
@@ -136,7 +141,6 @@ impl DbState {
             readers.push(Mutex::new(open_reader_connection(&path)?));
         }
         let search_reader = Mutex::new(open_reader_connection(&path)?);
-        let assistant_reader = Mutex::new(open_reader_connection(&path)?);
         let data_repair_version = read_user_version(&writer)?;
         let retention = retention::RetentionStore::load(&path);
 
@@ -148,13 +152,15 @@ impl DbState {
                 next_reader: AtomicUsize::new(0),
                 search_reader,
                 search_epoch: AtomicU64::new(0),
-                assistant_reader,
+                assistant_reader: Mutex::new(None),
                 previous_shutdown_unclean,
                 retention,
             }),
         };
-        state.spawn_feed_count_repair_if_needed(data_repair_version);
+        // The backfill probe takes the writer. Run it before the repair can
+        // acquire that mutex for the library-wide startup recount.
         state.spawn_search_backfill_if_needed();
+        state.spawn_data_repairs_if_needed(data_repair_version);
         Ok(state)
     }
 
@@ -337,11 +343,15 @@ impl DbState {
         tauri::async_runtime::spawn_blocking(move || {
             // A panic in an earlier request must not disable assistants until
             // restart: the connection itself is still fine, so recover it.
-            let connection = db
+            let mut reader = db
                 .inner
                 .assistant_reader
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if reader.is_none() {
+                *reader = Some(open_reader_connection(&db.inner.path)?);
+            }
+            let connection = reader.as_ref().expect("assistant connection is open");
             let deadline = std::time::Instant::now() + timeout;
             connection
                 .progress_handler(
@@ -349,7 +359,7 @@ impl DbState {
                     Some(move || std::time::Instant::now() >= deadline),
                 )
                 .map_err(|error| format!("Failed to install assistant query timeout: {error}"))?;
-            let result = action(&connection);
+            let result = action(connection);
             let _ = connection.progress_handler::<fn() -> bool>(0, None);
             result
         })
@@ -390,16 +400,15 @@ impl DbState {
         self.inner.path.clone()
     }
 
-    /// Runs the one-time per-subscription count repair on a background thread
-    /// so startup never waits on the library-wide grouped recount.
-    fn spawn_feed_count_repair_if_needed(&self, current_version: i64) {
+    /// Keep the one-time library repairs off the startup thread.
+    fn spawn_data_repairs_if_needed(&self, current_version: i64) {
         if current_version >= DATA_REPAIR_VERSION {
             return;
         }
         let db = self.clone();
         std::thread::spawn(move || {
-            if let Err(error) = db.with_writer(run_data_repairs) {
-                eprintln!("[Yomi Reader] Feed count repair failed: {error}");
+            if let Err(error) = run_data_repairs(&db) {
+                eprintln!("[Yomi Reader] Database data repair failed: {error}");
             }
         });
     }
@@ -460,7 +469,7 @@ impl DbState {
                     Connection::open_in_memory().expect("open search reader"),
                 ),
                 search_epoch: AtomicU64::new(0),
-                assistant_reader: Mutex::new(Connection::open_in_memory().expect("open assistant reader")),
+                assistant_reader: Mutex::new(None),
                 previous_shutdown_unclean: false,
                 retention: retention::RetentionStore::in_memory(),
             }),
@@ -519,29 +528,89 @@ fn read_user_version(connection: &Connection) -> Result<i64, String> {
 /// One-time data repairs keyed on `PRAGMA user_version` (the `_migrations`
 /// ledger tracks schema shape; this tracks data fixes and large-table index
 /// builds that must not run on the startup thread). Runs on a background
-/// thread from [`DbState::load`]; every step is idempotent and all pending
-/// steps commit with the version stamp in one savepoint.
+/// thread from [`DbState::load`]. The version advances only after each repair
+/// finishes. A partially applied favicon repair can safely resume next launch.
 /// - v1: per-subscription unread/article counts — older builds counted by the
 ///   canonical `articles.feed_id` owner, so overlapping subscriptions showed 0
 ///   unread on every feed but the owner.
 /// - v2: `idx_saved_articles_link` (saved-import dedupe by link).
-pub(crate) fn run_data_repairs(connection: &Connection) -> Result<(), String> {
-    let current = read_user_version(connection)?;
+/// - v3: remove redundant article favicon copies in short writer transactions.
+pub(crate) fn run_data_repairs(db: &DbState) -> Result<(), String> {
+    let current = db.with_writer(run_legacy_data_repairs)?;
     if current >= DATA_REPAIR_VERSION {
         return Ok(());
+    }
+
+    let mut next_row = Some(i64::MIN);
+    while let Some(start) = next_row {
+        next_row = db.with_writer(|connection| repair_article_favicon_batch(connection, start))?;
+        if next_row.is_some() {
+            std::thread::sleep(FAVICON_REPAIR_PAUSE);
+        }
+    }
+
+    db.with_writer(|connection| stamp_data_repair_version(connection, DATA_REPAIR_VERSION))
+}
+
+fn run_legacy_data_repairs(connection: &Connection) -> Result<i64, String> {
+    let current = read_user_version(connection)?;
+    if current >= 2 {
+        return Ok(current);
     }
     with_savepoint(connection, "data_repairs", |connection| {
         if current < 1 {
             articles::recount_all_feed_article_counts(connection)?;
         }
-        if current < 2 {
-            connection
-                .execute_batch(CREATE_SAVED_ARTICLES_LINK_INDEX)
-                .map_err(|error| format!("Failed to create saved article link index: {error}"))?;
-        }
         connection
-            .execute_batch(&format!("PRAGMA user_version = {DATA_REPAIR_VERSION}"))
-            .map_err(|error| format!("Failed to stamp database user_version: {error}"))
+            .execute_batch(CREATE_SAVED_ARTICLES_LINK_INDEX)
+            .map_err(|error| format!("Failed to create saved article link index: {error}"))?;
+        stamp_data_repair_version(connection, 2)?;
+        Ok(2)
+    })
+}
+
+fn stamp_data_repair_version(connection: &Connection, version: i64) -> Result<(), String> {
+    connection
+        .pragma_update(None, "user_version", version)
+        .map_err(|error| format!("Failed to stamp database user_version: {error}"))
+}
+
+fn repair_article_favicon_batch(
+    connection: &Connection,
+    start: i64,
+) -> Result<Option<i64>, String> {
+    use rusqlite::params;
+
+    with_savepoint(connection, "repair_article_favicons", |connection| {
+        // Page by rowid so even a batch with zero matching icons advances,
+        // without scanning the rest of the library under the writer lock.
+        let (end, scanned): (Option<i64>, i64) = connection
+            .query_row(
+                "SELECT MAX(rowid), COUNT(*) FROM (
+                    SELECT rowid FROM articles WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2
+                 )",
+                params![start, FAVICON_REPAIR_BATCH_SIZE],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| format!("Failed to select article favicon repair batch: {error}"))?;
+        let Some(end) = end else {
+            return Ok(None);
+        };
+        connection
+            .execute(
+                "UPDATE articles SET feed_favicon = NULL
+                 WHERE rowid BETWEEN ?1 AND ?2 AND feed_favicon IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM feeds
+                       WHERE id = articles.feed_id
+                         AND CAST(favicon AS BLOB) = CAST(articles.feed_favicon AS BLOB))",
+                params![start, end],
+            )
+            .map_err(|error| format!("Failed to clear duplicate article favicons: {error}"))?;
+        Ok(if scanned == FAVICON_REPAIR_BATCH_SIZE {
+            end.checked_add(1)
+        } else {
+            None
+        })
     })
 }
 
@@ -698,6 +767,36 @@ fn read_foreign_keys_enabled(connection: &Connection) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn assistant_reader_opens_lazily_on_first_assistant_query() {
+        use std::fs;
+
+        let directory =
+            std::env::temp_dir().join(format!("kiji-assistant-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).expect("create test directory");
+        let path = directory.join("kiji.db");
+        let writer = super::open_and_initialize(&path).expect("seed database");
+        super::stamp_data_repair_version(&writer, super::DATA_REPAIR_VERSION).unwrap();
+        drop(writer);
+
+        let db = DbState::load_from_path(path).expect("load database");
+        assert!(db.inner.assistant_reader.lock().unwrap().is_none());
+        let query_only: i64 = tauri::async_runtime::block_on(db.assistant_read(
+            std::time::Duration::from_secs(1),
+            |connection| {
+                connection
+                    .query_row("PRAGMA query_only", [], |row| row.get(0))
+                    .map_err(|error| error.to_string())
+            },
+        ))
+        .expect("assistant query");
+        assert_eq!(query_only, 1);
+        assert!(db.inner.assistant_reader.lock().unwrap().is_some());
+        db.mark_clean_shutdown();
+        drop(db);
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
     fn search_backfill_retries_with_growing_waits_then_stops() {
         use std::time::Duration;
         let delays: Vec<_> = (1..=7).map(super::search_backfill_retry_delay).collect();
@@ -745,7 +844,7 @@ mod tests {
                 next_reader: AtomicUsize::new(0),
                 search_reader: Mutex::new(Connection::open_in_memory().expect("open search reader")),
                 search_epoch: AtomicU64::new(0),
-                assistant_reader: Mutex::new(Connection::open_in_memory().expect("open assistant reader")),
+                assistant_reader: Mutex::new(None),
                 previous_shutdown_unclean: false,
                 retention: super::retention::RetentionStore::in_memory(),
             }),
@@ -842,7 +941,7 @@ mod tests {
                 next_reader: AtomicUsize::new(0),
                 search_reader: Mutex::new(Connection::open_in_memory().expect("open search reader")),
                 search_epoch: AtomicU64::new(0),
-                assistant_reader: Mutex::new(Connection::open_in_memory().expect("open assistant reader")),
+                assistant_reader: Mutex::new(None),
                 previous_shutdown_unclean: false,
                 retention: super::retention::RetentionStore::in_memory(),
             }),
@@ -894,6 +993,7 @@ mod tests {
                 cursor_hash: None,
                 include_total: None,
                 today: None,
+                ..Default::default()
             },
         )
         .expect("query articles");
@@ -920,6 +1020,7 @@ mod tests {
                 search_text: Some("Saved".to_string()),
                 search_epoch: None,
                 include_total: None,
+                ..Default::default()
             },
         )
         .expect("query saved");
@@ -1344,6 +1445,7 @@ mod tests {
                 cursor_hash: None,
                 include_total: None,
                 today: None,
+                ..Default::default()
             },
         )
         .expect("query articles");
@@ -1482,6 +1584,7 @@ mod tests {
                 cursor_hash: None,
                 include_total: None,
                 today: None,
+                ..Default::default()
             },
         )
         .expect("query runtime feed");
@@ -1491,8 +1594,8 @@ mod tests {
         assert_eq!(runtime_page.articles[0].hash, shared_hash);
         assert_eq!(runtime_page.articles[0].feed_id, "feed-runtime");
         assert_eq!(
-            runtime_page.articles[0].feed_title.as_deref(),
-            Some("RuntimeWire")
+            runtime_page.feed_meta_by_id["feed-runtime"].title,
+            "RuntimeWire"
         );
 
         let hn_page = query_articles(
@@ -1516,12 +1619,13 @@ mod tests {
                 cursor_hash: None,
                 include_total: None,
                 today: None,
+                ..Default::default()
             },
         )
         .expect("query hn feed");
 
         assert_eq!(hn_page.articles[0].feed_id, "feed-hn");
-        assert_eq!(hn_page.articles[0].feed_title.as_deref(), Some("Hacker News"));
+        assert_eq!(hn_page.feed_meta_by_id["feed-hn"].title, "Hacker News");
     }
 
     #[test]
@@ -1628,6 +1732,7 @@ mod tests {
                 cursor_hash: None,
                 include_total: Some(false),
                 today: None,
+                ..Default::default()
             },
         )
         .expect("query station tag page");
@@ -1659,6 +1764,7 @@ mod tests {
                 cursor_hash: Some("station-hash-00".to_string()),
                 include_total: Some(false),
                 today: None,
+                ..Default::default()
             },
         )
         .expect("query station feed_ids cursor page");
@@ -1770,69 +1876,71 @@ mod tests {
         };
 
         assert_eq!(super::read_user_version(&connection).expect("version"), 0);
-        super::run_data_repairs(&connection).expect("run data repairs");
-        assert_eq!(
-            stored(&connection),
-            vec![
-                ("feed-a".to_string(), 1, 1),
-                ("feed-b".to_string(), 1, 2),
-                ("feed-empty".to_string(), 0, 0),
-            ]
-        );
-        assert_eq!(
-            super::read_user_version(&connection).expect("version"),
-            super::DATA_REPAIR_VERSION
-        );
-        assert!(connection.is_autocommit());
+        let db = DbState::for_tests(connection);
+        super::run_data_repairs(&db).expect("run data repairs");
+        db.with_writer(|connection| {
+            assert_eq!(
+                stored(connection),
+                vec![
+                    ("feed-a".to_string(), 1, 1),
+                    ("feed-b".to_string(), 1, 2),
+                    ("feed-empty".to_string(), 0, 0),
+                ]
+            );
+            assert_eq!(
+                super::read_user_version(connection).expect("version"),
+                super::DATA_REPAIR_VERSION
+            );
+            assert!(connection.is_autocommit());
 
-        let link_index: i64 = connection
-            .query_row(
+            let link_index: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_saved_articles_link'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("read index catalog");
-        assert_eq!(link_index, 1, "repair v2 must create idx_saved_articles_link");
-        let saved_link_plan: String = connection
-            .query_row(
+                [], |row| row.get(0),
+            ).expect("read index catalog");
+            assert_eq!(link_index, 1, "repair v2 must create idx_saved_articles_link");
+            let saved_link_plan: String = connection.query_row(
                 "EXPLAIN QUERY PLAN SELECT id FROM saved_articles WHERE link = 'https://x'",
-                [],
-                |row| row.get(3),
-            )
-            .expect("saved link plan");
-        assert!(saved_link_plan.contains("idx_saved_articles_link"), "{saved_link_plan}");
+                [], |row| row.get(3),
+            ).expect("saved link plan");
+            assert!(saved_link_plan.contains("idx_saved_articles_link"), "{saved_link_plan}");
 
-        // Stamped: a later launch must not rescan the library.
-        connection
-            .execute("UPDATE feeds SET unread_count = 42 WHERE id = 'feed-a'", [])
-            .expect("perturb counts");
-        super::run_data_repairs(&connection).expect("rerun data repairs");
-        assert_eq!(stored(&connection)[0], ("feed-a".to_string(), 42, 1));
+            connection.execute("UPDATE feeds SET unread_count = 42 WHERE id = 'feed-a'", [])
+                .expect("perturb counts after repair");
+            Ok(())
+        }).unwrap();
+
+        super::run_data_repairs(&db).expect("rerun data repairs");
+        db.with_writer(|connection| {
+            assert_eq!(stored(connection)[0], ("feed-a".to_string(), 42, 1));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
-    fn data_repair_from_v1_only_adds_saved_link_index() {
+    fn data_repair_from_v1_adds_saved_link_index_without_recounting() {
         let mut connection = Connection::open_in_memory().expect("open in-memory database");
         run_migrations(&mut connection).expect("run migrations");
         connection
             .execute_batch(
-                "PRAGMA user_version = 1; \
-                 INSERT INTO feeds (id, title, url, created_at, unread_count, article_count) \
-                 VALUES ('feed-a', 'A', 'https://a.example/rss', '2026-01-01T00:00:00Z', 5, 5);",
+                "PRAGMA user_version = 1;
+             INSERT INTO feeds (id, title, url, created_at, unread_count, article_count)
+             VALUES ('feed-a', 'A', 'https://a.example/rss', '2026-01-01T00:00:00Z', 5, 5);",
             )
             .expect("seed v1 database");
-        super::run_data_repairs(&connection).expect("run data repairs");
-        let (unread, index_count): (i64, i64) = connection
-            .query_row(
-                "SELECT (SELECT unread_count FROM feeds WHERE id = 'feed-a'), \
-                 (SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_saved_articles_link')",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("read state");
-        assert_eq!(unread, 5, "v1 recount already applied; must not rerun");
-        assert_eq!(index_count, 1);
-        assert_eq!(super::read_user_version(&connection).expect("version"), 2);
+        let db = DbState::for_tests(connection);
+        super::run_data_repairs(&db).expect("run data repairs");
+        db.with_writer(|connection| {
+            let (unread, index_count): (i64, i64) = connection.query_row(
+                "SELECT (SELECT unread_count FROM feeds WHERE id = 'feed-a'),
+                        (SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_saved_articles_link')",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).expect("read state");
+            assert_eq!(unread, 5, "v1 recount already applied; must not rerun");
+            assert_eq!(index_count, 1);
+            assert_eq!(super::read_user_version(connection).expect("version"), 3);
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

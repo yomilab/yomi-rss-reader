@@ -1,4 +1,4 @@
-import { Howl, type HowlOptions } from 'howler';
+import type { HowlOptions } from 'howler';
 
 /**
  * App-wide audio playback. One sound plays at a time; every episode the user
@@ -61,8 +61,6 @@ const MAX_QUEUE_LENGTH = 30;
 
 type Listener = () => void;
 
-const defaultSoundFactory: AudioSoundFactory = (options) => new Howl(options);
-
 export class AudioPlaybackService {
   private snapshot: AudioPlaybackSnapshot = {
     queue: [],
@@ -78,9 +76,10 @@ export class AudioPlaybackService {
   private readonly positions = new Map<string, number>();
   private readonly durations = new Map<string, number>();
   private sound: AudioSound | null = null;
+  private soundLoadGeneration = 0;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(private readonly createSound: AudioSoundFactory = defaultSoundFactory) {}
+  constructor(private createSound?: AudioSoundFactory) {}
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -158,7 +157,13 @@ export class AudioPlaybackService {
   }
 
   pause(): void {
-    if (!this.sound) return;
+    if (!this.sound) {
+      if (this.snapshot.status === 'loading') {
+        this.update({ status: 'paused' });
+        this.setMediaSessionState('paused');
+      }
+      return;
+    }
     this.sound.pause();
     // Howler reports pause asynchronously for html5 audio; reflect it now so
     // the button does not lag behind the click.
@@ -248,12 +253,41 @@ export class AudioPlaybackService {
 
     this.saveCurrentPosition();
     this.unloadSound();
+    const generation = this.soundLoadGeneration;
 
     const knownDuration = this.durations.get(id) ?? track.durationHint ?? 0;
     let start = this.positions.get(id) ?? 0;
     if (knownDuration > 0 && start >= knownDuration - FINISHED_THRESHOLD_SECONDS) start = 0;
 
-    const sound = this.createSound({
+    this.update({
+      currentId: id,
+      status: autoplay ? 'loading' : 'paused',
+      position: start,
+      duration: knownDuration,
+      failed: false,
+    });
+    this.syncMediaSession();
+
+    const attachSound = (createSound: AudioSoundFactory) => {
+      if (generation !== this.soundLoadGeneration) return;
+      this.attachSound(track, createSound);
+    };
+    if (this.createSound) {
+      attachSound(this.createSound);
+    } else {
+      void import('howler').then(({ Howl }) => {
+        this.createSound ??= (options) => new Howl(options);
+        attachSound(this.createSound);
+      }).catch(() => {
+        if (generation === this.soundLoadGeneration) {
+          this.update({ status: 'paused', failed: true });
+        }
+      });
+    }
+  }
+
+  private attachSound(track: AudioTrack, createSound: AudioSoundFactory): void {
+    const sound = createSound({
       src: [track.src],
       html5: true, // Stream long episodes instead of decoding them up front.
       rate: this.snapshot.rate,
@@ -267,17 +301,9 @@ export class AudioPlaybackService {
       onplayerror: () => this.handleError(sound),
     });
     this.sound = sound;
-    if (start > 0) sound.seek(start);
-
-    this.update({
-      currentId: id,
-      status: autoplay ? 'loading' : 'paused',
-      position: start,
-      duration: knownDuration,
-      failed: false,
-    });
-    this.syncMediaSession();
-    if (autoplay) sound.play();
+    const { position, status } = this.snapshot;
+    if (position > 0) sound.seek(position);
+    if (status === 'loading') sound.play();
   }
 
   private handleLoad(sound: AudioSound): void {
@@ -362,6 +388,7 @@ export class AudioPlaybackService {
   }
 
   private unloadSound(): void {
+    this.soundLoadGeneration += 1;
     this.stopTicking();
     if (!this.sound) return;
     const sound = this.sound;

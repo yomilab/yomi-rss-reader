@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { EmojiSubmenu } from '@/components/common/EmojiPicker/EmojiSubmenu';
+import { LazyEmojiSubmenu } from '@/components/common/EmojiPicker/LazyEmojiSubmenu';
 import {
   CloseGlyph,
   FeedsGlyph,
@@ -322,7 +322,7 @@ export const FeedEditorDialog: React.FC<FeedEditorDialogProps> = ({
         </div>
         <button type="submit" hidden aria-hidden="true" tabIndex={-1} />
       </form>
-      <EmojiSubmenu
+      <LazyEmojiSubmenu
         isOpen={!!emojiAnchor}
         anchorEl={emojiAnchor}
         position="right"

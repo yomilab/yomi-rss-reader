@@ -6,27 +6,39 @@ use tauri::State;
 use crate::diagnostics::robustness::{record_many, RobustnessCounter};
 
 use super::{
-    models::{bool_to_i64, to_json_string, to_optional_json_string, SavedArticleRecord},
+    feeds::get_list_feed_metadata,
+    models::{
+        bool_to_i64, parse_json_value, retain_list_metadata, to_json_string, to_optional_json_string,
+        ListFeedMetadata, SavedArticleRecord,
+    },
     search::{body_snippet, create_fts_prefix_query, search_meta_cte_sql, search_tier_sql},
+    with_savepoint,
     DbState,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedArticleQueryRequest {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    pub cursor_date: Option<String>,
+    pub cursor_id: Option<String>,
     pub search_text: Option<String>,
     pub search_epoch: Option<String>,
     pub include_total: Option<bool>,
+    pub include_content: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedArticleQueryResponse {
     pub articles: Vec<SavedArticleRecord>,
     pub total: i64,
     pub cancelled: bool,
+    pub has_more: bool,
+    pub next_cursor_date: Option<String>,
+    pub next_cursor_id: Option<String>,
+    pub feed_meta_by_id: HashMap<String, ListFeedMetadata>,
     /// Search only: saved article id -> short excerpt of the body text for
     /// rows that matched in the body but not in title, description or author.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -61,10 +73,8 @@ pub async fn saved_query(
     {
         Some(response) => Ok(response),
         None => Ok(SavedArticleQueryResponse {
-            articles: Vec::new(),
-            total: 0,
             cancelled: true,
-            search_snippets: HashMap::new(),
+            ..Default::default()
         }),
     }
 }
@@ -358,133 +368,203 @@ pub fn query_saved_articles(
     connection: &Connection,
     request: SavedArticleQueryRequest,
 ) -> Result<SavedArticleQueryResponse, String> {
-    let mut conditions = Vec::new();
-    let mut bindings = Vec::new();
-    let normalized_search_text = request
+    with_savepoint(connection, "saved_list_page", |connection| {
+        query_saved_page(connection, request)
+    })
+}
+
+fn query_saved_page(
+    connection: &Connection,
+    request: SavedArticleQueryRequest,
+) -> Result<SavedArticleQueryResponse, String> {
+    let search_text = request
         .search_text
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty());
-
-    let search_query = normalized_search_text
-        .map(|search_text| {
-            create_fts_prefix_query(search_text)
+    let search_query = search_text
+        .map(|text| {
+            create_fts_prefix_query(text)
                 .ok_or_else(|| "Search text did not contain searchable tokens.".to_string())
         })
         .transpose()?;
-    if let Some(search_query) = search_query.clone() {
-        conditions.push("saved_articles_search MATCH ?".to_string());
-        bindings.push(Value::Text(search_query));
-    }
-
-    let from_sql = if normalized_search_text.is_some() {
-        "saved_articles_search JOIN saved_articles sa ON sa.rowid = saved_articles_search.rowid"
+    let is_search = search_query.is_some();
+    let (from_sql, search_where) = if is_search {
+        (
+            "saved_articles_search JOIN saved_articles sa ON sa.rowid = saved_articles_search.rowid",
+            "WHERE saved_articles_search MATCH ?",
+        )
     } else {
-        "saved_articles sa"
+        ("saved_articles sa", "")
     };
-    let where_sql = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
-
     let total = if request.include_total != Some(false) {
         connection
-            .query_row(
-                &format!("SELECT COUNT(*) FROM {from_sql} {where_sql}"),
-                params_from_iter(bindings.iter()),
-                |row| row.get::<_, i64>(0),
-            )
+            .prepare_cached(&format!("SELECT COUNT(*) FROM {from_sql} {search_where}"))
+            .and_then(|mut statement| {
+                statement.query_row(params_from_iter(search_query.iter()), |row| row.get(0))
+            })
             .map_err(|error| format!("Failed to count saved articles: {error}"))?
     } else {
         0
     };
 
-    // Title/description/author matches first, then body-only matches; each
-    // tier newest-saved first (see `search_tier_sql`).
-    let (search_meta_cte, tier_select, tier_order) = match &search_query {
-        Some(query) => (
-            search_meta_cte_sql("saved_articles_search", query),
-            format!("\n          {} AS search_tier,", search_tier_sql("sa.rowid")),
+    // The page keys drive the joins. Search results sort metadata matches before
+    // body matches, then use the same newest-first (date, id) order in each tier.
+    let mut bindings = Vec::new();
+    let mut conditions = Vec::new();
+    let (cte, tier_select, tier_order, search_body) = if let Some(query) = search_query {
+        let (cte, meta_query) = search_meta_cte_sql("saved_articles_search", &query);
+        bindings.extend([Value::Text(meta_query), Value::Text(query)]);
+        conditions.push("saved_articles_search MATCH ?".to_string());
+        (
+            format!("{cte}, "),
+            format!(", {} AS search_tier", search_tier_sql("sa.rowid")),
             "search_tier ASC, ",
-        ),
-        None => (String::new(), String::new(), ""),
+            "CASE WHEN page.search_tier = 1 THEN sa.content END",
+        )
+    } else {
+        ("WITH ".to_string(), String::new(), "", "NULL")
     };
-    let mut data_bindings = bindings;
-    let mut data_sql = format!(
+    let cursor = request.cursor_date.as_ref().zip(request.cursor_id.as_ref());
+    if let Some((date, id)) = cursor {
+        let keyset = "(sa.saved_date, sa.id) < (?, ?)";
+        if is_search {
+            let tier = search_tier_sql("sa.rowid");
+            let cursor_tier = format!(
+                "COALESCE((SELECT {} FROM saved_articles c WHERE c.id = ?), 0)",
+                search_tier_sql("c.rowid"),
+            );
+            conditions.push(format!(
+                "({tier} > {cursor_tier} OR ({tier} = {cursor_tier} AND {keyset}))"
+            ));
+            bindings.extend([Value::Text(id.clone()), Value::Text(id.clone())]);
+        } else {
+            conditions.push(keyset.to_string());
+        }
+        bindings.extend([Value::Text(date.clone()), Value::Text(id.clone())]);
+    }
+    let where_sql = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conditions.join(" AND "))
+    };
+    let mut page_size_sql = String::new();
+    if let Some(limit) = request.limit {
+        page_size_sql.push_str(" LIMIT ?");
+        bindings.push(Value::Integer(if limit < 0 {
+            limit
+        } else {
+            limit.saturating_add(1)
+        }));
+        if let Some(offset) = request.offset.filter(|_| cursor.is_none()) {
+            page_size_sql.push_str(" OFFSET ?");
+            bindings.push(Value::Integer(offset));
+        }
+    }
+    let include_content = request.include_content == Some(true);
+    let (content, highlights, notes) = if include_content {
+        ("sa.content", "sa.highlights_json", "sa.notes")
+    } else {
+        ("''", "NULL", "NULL")
+    };
+    let data_sql = format!(
         r#"
-        {search_meta_cte}SELECT{tier_select}
-          sa.id,
-          sa.article_hash,
-          sa.title,
-          sa.description,
-          sa.content,
-          sa.link,
-          sa.author,
-          sa.published_date,
-          sa.saved_date,
-          sa.last_read_at,
-          sa.feed_id,
-          sa.feed_url,
-          sa.feed_title,
-          sa.feed_favicon,
-          sa.feed_favicon_has_transparency,
-          sa.feed_favicon_bg_light,
-          sa.feed_favicon_bg_dark,
-          sa.preview_image,
-          sa.metadata_json,
-          sa.highlights_json,
-          sa.notes
-        FROM {from_sql}
-        {where_sql}
-        ORDER BY {tier_order}sa.saved_date DESC
+        {cte}page AS MATERIALIZED (
+          SELECT sa.id, sa.saved_date{tier_select}
+          FROM {from_sql}
+          {where_sql}
+          ORDER BY {tier_order}sa.saved_date DESC, sa.id DESC
+          {page_size_sql}
+        )
+        SELECT
+          sa.id, sa.article_hash, sa.title, sa.description, {content} AS content,
+          sa.link, sa.author, COALESCE(sa.published_date, a.published_date) AS published_date,
+          sa.saved_date, sa.last_read_at, sa.feed_id,
+          COALESCE(NULLIF(sa.feed_url, ''), f.url, a.feed_url) AS feed_url,
+          COALESCE(NULLIF(sa.feed_title, ''), f.title, a.feed_title) AS feed_title,
+          CASE WHEN f.id IS NULL THEN COALESCE(NULLIF(sa.feed_favicon, ''), a.feed_favicon) END AS feed_favicon,
+          COALESCE(sa.feed_favicon_has_transparency, a.feed_favicon_has_transparency) AS feed_favicon_has_transparency,
+          COALESCE(sa.feed_favicon_bg_light, a.feed_favicon_bg_light) AS feed_favicon_bg_light,
+          COALESCE(sa.feed_favicon_bg_dark, a.feed_favicon_bg_dark) AS feed_favicon_bg_dark,
+          a.feed_image,
+          sa.preview_image, sa.metadata_json, a.metadata_json AS linked_metadata_json,
+          {highlights} AS highlights_json, {notes} AS notes,
+          {search_body} AS search_body
+        FROM page
+        JOIN saved_articles sa ON sa.id = page.id
+        LEFT JOIN articles a ON a.hash = sa.article_hash AND sa.feed_id NOT IN ('saved', 'clipboard', '')
+        LEFT JOIN feeds f ON f.id = sa.feed_id
+        ORDER BY {tier_order}page.saved_date DESC, page.id DESC
         "#
     );
-    if let Some(limit) = request.limit {
-        data_sql.push_str(" LIMIT ?");
-        data_bindings.push(Value::Integer(limit));
-        if let Some(offset) = request.offset {
-            data_sql.push_str(" OFFSET ?");
-            data_bindings.push(Value::Integer(offset));
-        }
-    }
 
     let mut statement = connection
-        .prepare(&data_sql)
+        .prepare_cached(&data_sql)
         .map_err(|error| format!("Failed to prepare saved article query: {error}"))?;
-    let is_search = normalized_search_text.is_some();
-    let rows = statement
-        .query_map(params_from_iter(data_bindings.iter()), |row| {
-            let tier = if is_search {
-                row.get::<_, i64>("search_tier")?
-            } else {
-                0
-            };
-            Ok((SavedArticleRecord::from_row(row)?, tier))
-        })
+    let mut rows = statement
+        .query(params_from_iter(bindings.iter()))
         .map_err(|error| format!("Failed to query saved articles: {error}"))?;
-    let rows = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to read saved article row: {error}"))?;
-    let mut search_snippets = HashMap::new();
-    if let Some(search_text) = normalized_search_text {
-        for (article, _) in rows.iter().filter(|(_, tier)| *tier == 1) {
-            let snippet = article
-                .content
-                .as_deref()
-                .and_then(|content| body_snippet(content, search_text));
-            if let Some(snippet) = snippet {
-                search_snippets.insert(article.id.clone(), snippet);
-            }
+    let mut response = SavedArticleQueryResponse {
+        total,
+        ..Default::default()
+    };
+    let limit = request.limit.and_then(|limit| usize::try_from(limit).ok());
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| format!("Failed to read saved article row: {error}"))?
+    {
+        if limit == Some(response.articles.len()) {
+            response.has_more = true;
+            break;
         }
+        let (article, snippet) = (|| -> rusqlite::Result<_> {
+            let mut article = SavedArticleRecord::from_row(row)?;
+            let mut linked_metadata = parse_json_value(row.get("linked_metadata_json")?);
+            retain_list_metadata(&mut linked_metadata);
+            if !include_content {
+                retain_list_metadata(&mut article.metadata);
+            }
+            if let Some(serde_json::Value::Object(linked)) = linked_metadata {
+                let metadata = article
+                    .metadata
+                    .get_or_insert_with(|| serde_json::json!({}));
+                if let Some(fields) = metadata.as_object_mut() {
+                    for (key, value) in linked {
+                        let existing = fields.entry(key).or_insert(serde_json::Value::Null);
+                        if existing.is_null() || existing.as_array().is_some_and(Vec::is_empty) {
+                            *existing = value;
+                        }
+                    }
+                }
+            }
+            let snippet = if let Some(text) = search_text {
+                row.get::<_, Option<String>>("search_body")?
+                    .and_then(|body| body_snippet(&body, text))
+            } else {
+                None
+            };
+            Ok((article, snippet))
+        })()
+        .map_err(|error| format!("Failed to project saved article row: {error}"))?;
+        if let Some(snippet) = snippet {
+            response.search_snippets.insert(article.id.clone(), snippet);
+        }
+        response.articles.push(article);
     }
 
-    Ok(SavedArticleQueryResponse {
-        articles: rows.into_iter().map(|(article, _)| article).collect(),
-        total,
-        cancelled: false,
-        search_snippets,
-    })
+    if let Some(last) = response.articles.last() {
+        response.next_cursor_date = Some(last.saved_date.clone());
+        response.next_cursor_id = Some(last.id.clone());
+    }
+    response.feed_meta_by_id = get_list_feed_metadata(
+        connection,
+        response
+            .articles
+            .iter()
+            .filter_map(|article| article.feed_id.as_deref()),
+        false,
+    )?;
+    Ok(response)
 }
 
 pub fn insert_saved_article(
@@ -542,10 +622,15 @@ pub fn insert_saved_article(
 pub fn get_saved_articles_page(
     connection: &Connection,
     limit: i64,
-    offset: i64,
+    cursor: Option<(&str, &str)>,
 ) -> Result<Vec<SavedArticleRecord>, String> {
+    let where_sql = if cursor.is_some() {
+        "WHERE (saved_date, id) < (?, ?)"
+    } else {
+        ""
+    };
     let mut statement = connection
-        .prepare(
+        .prepare_cached(&format!(
             r#"
             SELECT
               id, article_hash, title, description, content, link, author,
@@ -554,14 +639,18 @@ pub fn get_saved_articles_page(
               feed_favicon_bg_light, feed_favicon_bg_dark, preview_image,
               metadata_json, highlights_json, notes
             FROM saved_articles
+            {where_sql}
             ORDER BY saved_date DESC, id DESC
-            LIMIT ?1 OFFSET ?2
+            LIMIT ?
             "#,
-        )
+        ))
         .map_err(|error| format!("Failed to prepare saved article page query: {error}"))?;
-    let rows = statement
-        .query_map(params![limit, offset], SavedArticleRecord::from_row)
-        .map_err(|error| format!("Failed to query saved article page: {error}"))?;
+    let rows = if let Some((date, id)) = cursor {
+        statement.query_map(params![date, id, limit], SavedArticleRecord::from_row)
+    } else {
+        statement.query_map(params![limit], SavedArticleRecord::from_row)
+    }
+    .map_err(|error| format!("Failed to query saved article page: {error}"))?;
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Failed to read saved article row: {error}"))
@@ -578,7 +667,7 @@ pub fn list_saved_articles(connection: &Connection) -> Result<Vec<SavedArticleRe
               feed_favicon_bg_light, feed_favicon_bg_dark, preview_image,
               metadata_json, highlights_json, notes
             FROM saved_articles
-            ORDER BY saved_date DESC
+            ORDER BY saved_date DESC, id DESC
             "#,
         )
         .map_err(|error| format!("Failed to prepare saved article list query: {error}"))?;
@@ -678,6 +767,142 @@ mod tests {
         connection
             .query_row("SELECT COUNT(*) FROM saved_articles", [], |row| row.get(0))
             .expect("count saved articles")
+    }
+
+    #[test]
+    fn saved_keyset_and_export_pages_match_offset_order_on_date_ties() {
+        let connection = setup_connection();
+        for (id, date) in [
+            ("a", "02"),
+            ("e", "02"),
+            ("b", "02"),
+            ("c", "01"),
+            ("d", "01"),
+            ("f", "03"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO saved_articles (id, article_hash, saved_date) VALUES (?1, ?1, ?2)",
+                    params![id, date],
+                )
+                .unwrap();
+        }
+        let mut cursor = (None, None);
+        let mut seen = Vec::new();
+        for offset in [0, 2, 4] {
+            let keyset = query_saved_articles(
+                &connection,
+                SavedArticleQueryRequest {
+                    limit: Some(2),
+                    offset: (offset > 0).then_some(999),
+                    cursor_date: cursor.0.clone(),
+                    cursor_id: cursor.1.clone(),
+                    include_total: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let offset_page = query_saved_articles(
+                &connection,
+                SavedArticleQueryRequest {
+                    limit: Some(2),
+                    offset: Some(offset),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let export_page = get_saved_articles_page(
+                &connection,
+                2,
+                cursor.0.as_deref().zip(cursor.1.as_deref()),
+            )
+            .unwrap();
+            let ids = |rows: &[SavedArticleRecord]| {
+                rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(ids(&keyset.articles), ids(&offset_page.articles));
+            assert_eq!(ids(&keyset.articles), ids(&export_page));
+            assert_eq!(keyset.total, 0);
+            assert_eq!(keyset.has_more, offset < 4);
+            seen.extend(ids(&keyset.articles));
+            cursor = (keyset.next_cursor_date, keyset.next_cursor_id);
+        }
+        assert_eq!(seen, ["f", "e", "b", "a", "d", "c"]);
+    }
+
+    #[test]
+    fn saved_list_loads_joined_metadata_and_body_snippets_without_the_snapshot_body() {
+        let connection = setup_connection();
+        connection.execute_batch(
+            "INSERT INTO feeds (id, title, url, created_at, emoji, favicon, image)
+               VALUES ('f', 'Live Feed', 'https://example.com/rss', '01', '🎧', 'data:icon', 'https://example.com/feed.jpg');
+             INSERT INTO articles (hash, feed_id, fetched_date, published_date, metadata_json)
+               VALUES ('h', 'f', '02', '01', '{\"leadImage\":\"https://example.com/lead.jpg\",\"enclosures\":[{\"url\":\"https://example.com/p.mp3\",\"type\":\"audio/mpeg\"}],\"duration\":42}');
+             INSERT INTO saved_articles (id, article_hash, feed_id, title, content, saved_date, preview_image, highlights_json, notes)
+               VALUES ('body', 'h', 'f', 'Saved episode', '<p>Glass harmonica concert</p>', '03', 'https://example.com/preview.jpg', '[{}]', 'my notes'),
+                      ('title', 'imported', NULL, 'Harmonica', '<p>other text</p>', '01', NULL, '[]', NULL);",
+        ).unwrap();
+        let search = || SavedArticleQueryRequest {
+            search_text: Some("harmonica".to_string()),
+            limit: Some(1),
+            include_total: Some(false),
+            ..Default::default()
+        };
+        let first = query_saved_articles(&connection, search()).unwrap();
+        assert_eq!(first.articles[0].id, "title");
+        assert!(first.has_more);
+        let page = query_saved_articles(
+            &connection,
+            SavedArticleQueryRequest {
+                cursor_date: first.next_cursor_date,
+                cursor_id: first.next_cursor_id,
+                ..search()
+            },
+        )
+        .unwrap();
+        let article = &page.articles[0];
+        assert_eq!(article.id, "body");
+        assert!(!page.has_more);
+        assert_eq!(article.content.as_deref(), Some(""));
+        assert!(article.highlights.is_empty() && article.notes.is_none());
+        assert!(page.search_snippets["body"].contains("harmonica"));
+        assert_eq!(article.feed_title.as_deref(), Some("Live Feed"));
+        assert_eq!(article.feed_url.as_deref(), Some("https://example.com/rss"));
+        assert_eq!(article.published_date.as_deref(), Some("01"));
+        assert_eq!(
+            article.preview_image.as_deref(),
+            Some("https://example.com/preview.jpg")
+        );
+        assert_ne!(article.preview_image, article.feed_image);
+        assert_eq!(page.feed_meta_by_id["f"].emoji.as_deref(), Some("🎧"));
+        assert!(page.feed_meta_by_id["f"].favicon_stored);
+        let metadata = article.metadata.as_ref().unwrap();
+        assert_eq!(metadata["leadImage"], "https://example.com/lead.jpg");
+        assert_eq!(metadata["enclosures"][0]["type"], "audio/mpeg");
+        assert_eq!(metadata["duration"], 42);
+
+        connection
+            .execute_batch("DELETE FROM articles; DELETE FROM feeds;")
+            .unwrap();
+        let full = get_saved_article_by_id(&connection, "body")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            full.content.as_deref(),
+            Some("<p>Glass harmonica concert</p>")
+        );
+        assert_eq!(full.notes.as_deref(), Some("my notes"));
+        assert_eq!(full.highlights.len(), 1);
+        let requested_full = query_saved_articles(
+            &connection,
+            SavedArticleQueryRequest {
+                include_content: Some(true),
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(requested_full.articles[0].content, full.content);
     }
 
     #[test]

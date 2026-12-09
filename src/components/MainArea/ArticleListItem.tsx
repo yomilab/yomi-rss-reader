@@ -1,10 +1,10 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import StarIcon from '@mui/icons-material/Star';
+import { Star as StarIcon } from '@/components/common/Icons';
 import type { Article } from '@/types/article';
 import { renderHighlightedTextWithNonAsciiFont } from '@/utils/nonAsciiTypography';
-import { getArticleListRowSignature } from './articleListRowSignature';
+import { areArticleListRowsEqual } from './articleListRowSignature';
 import { isUsableImageUrl } from '@/utils/mediaUrl';
 import { DEFAULT_ARTICLE_LIST_DENSITY, type ArticleListDensity } from '@/lib/articleListDensity';
 
@@ -20,8 +20,8 @@ const ArticleListFavicon = ({
   alt?: string;
   itemId?: string;
 }): ReactElement => {
-  const [errored, setErrored] = useState(false);
-  const showImage = !!localFavicon && isBase64DataUrl(localFavicon) && !errored;
+  const [failedFavicon, setFailedFavicon] = useState<string>();
+  const showImage = !!localFavicon && isBase64DataUrl(localFavicon) && localFavicon !== failedFavicon;
 
   return (
     <span
@@ -35,7 +35,7 @@ const ArticleListFavicon = ({
           alt={alt}
           onError={() => {
             console.warn('[ArticleListFavicon] Failed to load favicon for:', itemId);
-            setErrored(true);
+            setFailedFavicon(localFavicon);
           }}
         />
       ) : (
@@ -293,14 +293,7 @@ export const ArticleListItem = memo<ArticleListItemProps>(
       </div>
     );
   },
-  (prevProps, nextProps) => {
-    // Keep comparator maintainable: compare one row-level render signature
-    // instead of repeating many display field checks inline.
-    const prevRowSignature = getArticleListRowSignature(prevProps.article);
-    const nextRowSignature = getArticleListRowSignature(nextProps.article);
-
-    return (
-      prevRowSignature === nextRowSignature &&
+  (prevProps, nextProps) => (
       prevProps.isActive === nextProps.isActive &&
       prevProps.isNew === nextProps.isNew &&
       prevProps.enableLayoutAnimation === nextProps.enableLayoutAnimation &&
@@ -311,9 +304,11 @@ export const ArticleListItem = memo<ArticleListItemProps>(
       prevProps.posInSet === nextProps.posInSet &&
       prevProps.setSize === nextProps.setSize &&
       prevProps.isTabStop === nextProps.isTabStop &&
-      prevProps.newAnimationOrder === nextProps.newAnimationOrder
-    );
-  }
+      prevProps.newAnimationOrder === nextProps.newAnimationOrder &&
+      prevProps.onSelect === nextProps.onSelect &&
+      prevProps.formatDateDisplay === nextProps.formatDateDisplay &&
+      areArticleListRowsEqual(prevProps.article, nextProps.article)
+  )
 );
 
 ArticleListItem.displayName = 'ArticleListItem';

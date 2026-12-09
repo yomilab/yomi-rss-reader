@@ -34,6 +34,11 @@ pub fn feed_request_cancelled_error() -> String {
     .to_invoke_error()
 }
 
+pub(crate) fn is_feed_request_cancelled(error: &str) -> bool {
+    serde_json::from_str::<FeedCommandError>(error)
+        .is_ok_and(|error| error.code == "FEED_REQUEST_CANCELLED")
+}
+
 pub fn feed_network_error(error: reqwest::Error) -> String {
     let code = if error.is_timeout() {
         "FEED_NETWORK_TIMEOUT"

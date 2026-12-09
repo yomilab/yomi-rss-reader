@@ -2,15 +2,13 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom';
 import data from '@emoji-mart/data';
 import Picker from '@emoji-mart/react';
-import { keybindingService } from '@/services/shortcuts/shortcutService';
 import './EmojiSubmenu.css';
 
-interface EmojiSubmenuProps {
+export interface EmojiSubmenuProps {
   isOpen: boolean;
   anchorEl: HTMLElement | null;
   position: 'left' | 'right';
   onEmojiSelect: (emoji: string) => void;
-  onClose: () => void;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   selectedEmoji?: string;
@@ -25,7 +23,6 @@ export const EmojiSubmenu: React.FC<EmojiSubmenuProps> = ({
   anchorEl,
   position,
   onEmojiSelect,
-  onClose,
   onMouseEnter,
   onMouseLeave,
   selectedEmoji: _selectedEmoji,
@@ -100,20 +97,6 @@ export const EmojiSubmenu: React.FC<EmojiSubmenuProps> = ({
       window.removeEventListener('resize', updatePosition);
     };
   }, [isOpen, anchorEl, calculatePosition]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-
-    return keybindingService.register({
-      type: 'keydown',
-      priority: 210,
-      handler: (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          onClose();
-        }
-      },
-    });
-  }, [isOpen, onClose]);
 
   if (!isOpen || !submenuPosition) return null;
 

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { parseFeed } from "@/services/feeds/feedsFetcher";
+import { parseFeed } from "@/services/feeds/feedParser";
 import { feedsManager } from "@/services/feeds/feedsManager";
 import * as articleStore from "@/stores/articleStore";
 import * as feedStore from "@/stores/feedStore";

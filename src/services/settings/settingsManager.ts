@@ -219,7 +219,7 @@ class SettingsManager {
       return native;
     }
 
-    await saveNativeAppSettings({
+    return saveNativeAppSettings({
       windowSize: {
         width: native.windowSize.width,
         height: native.windowSize.height,
@@ -228,7 +228,6 @@ class SettingsManager {
       },
     });
 
-    return loadNativeAppSettings();
   }
 
   /**
@@ -236,10 +235,12 @@ class SettingsManager {
    */
   async initialize(): Promise<UserSettings> {
     await this.migrateLegacySettingsIfNeeded();
-    let native = await loadNativeAppSettings();
-    const renderer = await this.loadRendererPreferences();
-    native = await this.migrateRendererWindowPositionToNative(native, renderer);
-    return mergeUserSettings(native, renderer);
+    const [native, renderer] = await Promise.all([
+      loadNativeAppSettings(),
+      this.loadRendererPreferences(),
+    ]);
+    const migratedNative = await this.migrateRendererWindowPositionToNative(native, renderer);
+    return mergeUserSettings(migratedNative, renderer);
   }
 
   async getSettings(): Promise<UserSettings> {

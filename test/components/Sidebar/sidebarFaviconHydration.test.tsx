@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { Feed } from '@/services/feeds/types';
 import type { Tag } from '@/types/tag';
 
@@ -10,7 +10,22 @@ const mocks = vi.hoisted(() => ({
   getAll: vi.fn(),
   getAllTags: vi.fn(),
   getFeedById: vi.fn(),
+  selectFeed: vi.fn().mockResolvedValue(undefined),
+  selectTag: vi.fn(),
+  renderFavicon: vi.fn(),
 }));
+
+vi.mock('@/components/common/FaviconImage', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/common/FaviconImage')>();
+  const OriginalFavicon = actual.FaviconImage;
+  return {
+    ...actual,
+    FaviconImage: (props: React.ComponentProps<typeof OriginalFavicon>) => {
+      mocks.renderFavicon(props.itemId);
+      return <OriginalFavicon {...props} />;
+    },
+  };
+});
 
 vi.mock('@/stores/feedStore', () => ({
   listSidebarSnapshot: mocks.listSidebarSnapshot,
@@ -33,9 +48,9 @@ vi.mock('@/services/feeds/opmlWorkflowService', () => ({
 vi.mock('@/contexts/FeedContext', () => ({
   useFeedNavigation: () => ({
     selectedTag: null,
-    selectTag: vi.fn(),
+    selectTag: mocks.selectTag,
     selectedFeedId: null,
-    selectFeed: vi.fn().mockResolvedValue(undefined),
+    selectFeed: mocks.selectFeed,
     clearFeedSelection: vi.fn(),
     openFeedEditView: vi.fn(),
   }),
@@ -112,6 +127,36 @@ describe('sidebar favicon hydration from the slim snapshot', () => {
     expect(mocks.getFavicons.mock.calls[0][0]).toEqual(['u1']);
     expect(mocks.getAll).not.toHaveBeenCalled();
     expect(mocks.getFeedById).not.toHaveBeenCalled();
+  });
+
+  it('applies a counts batch in one pass and only re-renders rows whose counts changed', async () => {
+    const count = 32;
+    let idReads = 0;
+    const rows = Array.from({ length: count }, (_, index) => ({
+      ...slim(`feed-${index}`, `Feed ${index}`, [], false),
+      get id() { idReads += 1; return `feed-${index}`; },
+      unreadCount: 1,
+      articleCount: 5,
+    }));
+    const counts = rows.map(({ id }) => ({ feedId: id, unreadCount: 1, articleCount: 5 }));
+    mocks.listSidebarSnapshot.mockResolvedValue({ feeds: rows, stations: [] });
+    render(<FeedList showAddModal={false} onCloseAddModal={vi.fn()} />);
+    await screen.findByText('Feed 31');
+    idReads = 0;
+    mocks.renderFavicon.mockClear();
+
+    act(() => feedLibraryMutationBus.publishFeedsCountsUpdated(counts));
+    expect(mocks.renderFavicon).not.toHaveBeenCalled();
+    expect(idReads).toBeLessThan(count * 10);
+
+    idReads = 0;
+    act(() => feedLibraryMutationBus.publishFeedsCountsUpdated([
+      ...counts.slice(0, -1),
+      { feedId: 'feed-31', unreadCount: 2, articleCount: 6 },
+    ]));
+    expect(mocks.renderFavicon.mock.calls).toEqual([['feed-31']]);
+    expect(screen.getByRole('button', { name: /Feed 31.*2 unread/ })).toBeInTheDocument();
+    expect(idReads).toBeLessThan(count * 12);
   });
 
   it('TagManager hydrates nested rows only for expanded stations', async () => {

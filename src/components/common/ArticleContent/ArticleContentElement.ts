@@ -1,29 +1,4 @@
-import Prism from 'prismjs';
-import 'prismjs/components/prism-markup';
-import 'prismjs/components/prism-css';
-import 'prismjs/components/prism-clike';
-import 'prismjs/components/prism-javascript';
-import 'prismjs/components/prism-jsx';
-import 'prismjs/components/prism-typescript';
-import 'prismjs/components/prism-tsx';
-import 'prismjs/components/prism-json';
-import 'prismjs/components/prism-bash';
-import 'prismjs/components/prism-python';
-import 'prismjs/components/prism-sql';
-import 'prismjs/components/prism-yaml';
-import 'prismjs/components/prism-markdown';
-import 'prismjs/components/prism-swift';
-import 'prismjs/components/prism-go';
-import 'prismjs/components/prism-rust';
-import 'prismjs/components/prism-c';
-import 'prismjs/components/prism-cpp';
-import 'prismjs/components/prism-java';
-import 'prismjs/components/prism-ruby';
-import 'prismjs/components/prism-markup-templating';
-import 'prismjs/components/prism-php';
-import 'prismjs/components/prism-kotlin';
-import prismLightTheme from 'prismjs/themes/prism.css?raw';
-import prismDarkTheme from 'prismjs/themes/prism-tomorrow.css?raw';
+import { detectCodeLanguage, highlightCode } from '@/services/articles/prismHighlight';
 import liteYouTubeStyles from 'lite-youtube-embed/src/lite-yt-embed.css?raw';
 import brokenImagePlaceholderSvg from '@/assets/icons/hide_image.svg?raw';
 import { unwrapEmbeddedMediaAnchors, convertYouTubeIframesInContainer, repairNonImageMediaImages } from './mediaEmbedUtils';
@@ -67,6 +42,7 @@ class ArticleContentElement extends HTMLElement {
   private root: ShadowRoot;
   private lastContent = '';
   private prismThemeStyle: HTMLStyleElement;
+  private prismThemes?: typeof import('./prismThemes');
   private themeObserver?: MutationObserver;
   private mediaEnhancementTimer: number | null = null;
   private mediaEnhancementToken = 0;
@@ -283,6 +259,7 @@ class ArticleContentElement extends HTMLElement {
 
       .article-content-container img.ac-img-reveal {
         animation: ac-img-fade-in 0.28s ease-out;
+        animation-play-state: var(--window-animation-play-state, running);
       }
 
       @keyframes ac-img-fade-in {
@@ -607,7 +584,6 @@ class ArticleContentElement extends HTMLElement {
     this.prismThemeStyle = document.createElement('style');
     this.root.appendChild(this.prismThemeStyle);
 
-    this.applyPrismTheme();
     this.observeThemeChanges();
 
     this.root.addEventListener('click', this.handleLinkClick.bind(this) as EventListener, true);
@@ -634,6 +610,14 @@ class ArticleContentElement extends HTMLElement {
     if (container) {
       container.innerHTML = html;
       this.lastContent = html;
+      if (container.querySelector('pre') && !this.prismThemes) {
+        void import('./prismThemes').then((themes) => {
+          this.prismThemes = themes;
+          this.applyPrismTheme();
+        }).catch((error: unknown) => {
+          console.warn('Failed to load code block styles', error);
+        });
+      }
       wrapNonAsciiTextNodes(container);
       repairNonImageMediaImages(container);
 
@@ -652,9 +636,9 @@ class ArticleContentElement extends HTMLElement {
         this.resolveRelativeUrls(container, options.baseUrl);
       }
 
-      this.applySyntaxHighlighting(container);
       this.suppressListMarkersForImageItems(container);
       this.scheduleMediaEnhancements(container, options?.deferMediaProcessingMs ?? 0, options?.baseUrl);
+      this.applySyntaxHighlighting(container);
       this.dispatchContentMetrics(container, html);
     }
   }
@@ -856,6 +840,7 @@ class ArticleContentElement extends HTMLElement {
    * Highlight code blocks with PrismJS inside the shadow-root content.
    */
   private applySyntaxHighlighting(container: Element): void {
+    const token = this.mediaEnhancementToken;
     container.querySelectorAll('pre').forEach((preElement) => {
       const pre = preElement as HTMLElement;
       let code = pre.querySelector(':scope > code') as HTMLElement | null;
@@ -873,24 +858,29 @@ class ArticleContentElement extends HTMLElement {
         code.textContent = code.textContent || '';
       }
 
-      const explicitLanguageClass = Array.from(code.classList).find((cls) => cls.startsWith('language-'))
-        || Array.from(pre?.classList ?? []).find((cls) => cls.startsWith('language-'));
-
-      const language = explicitLanguageClass
-        ? explicitLanguageClass.replace('language-', '')
-        : this.detectCodeLanguage(code);
-
-      const normalizedLanguage = Prism.languages[language] ? language : 'none';
-      code.classList.add(`language-${normalizedLanguage}`);
-      pre.classList.add(`language-${normalizedLanguage}`);
-
-      Prism.highlightElement(code);
+      const codeBlock = code;
+      const language = detectCodeLanguage(
+        codeBlock.className,
+        pre.className,
+        codeBlock.closest('[class*="highlight-source-"], [class*="highlight-text-"]')?.className || '',
+      );
+      codeBlock.classList.add('language-' + (language ?? 'none'));
+      pre.classList.add('language-' + (language ?? 'none'));
+      if (!pre.hasAttribute('tabindex')) pre.tabIndex = 0;
+      if (language) {
+        void highlightCode(codeBlock.textContent || '', language).then((html) => {
+          if (html !== null && token === this.mediaEnhancementToken && container.contains(codeBlock)) {
+            codeBlock.innerHTML = html;
+          }
+        });
+      }
     });
   }
 
   private applyPrismTheme(): void {
+    if (!this.prismThemes) return;
     const currentTheme = document.documentElement.getAttribute('data-theme');
-    this.prismThemeStyle.textContent = currentTheme === 'dark' ? prismDarkTheme : prismLightTheme;
+    this.prismThemeStyle.textContent = currentTheme === 'dark' ? this.prismThemes.dark : this.prismThemes.light;
   }
 
   private observeThemeChanges(): void {
@@ -899,38 +889,6 @@ class ArticleContentElement extends HTMLElement {
       attributes: true,
       attributeFilter: ['data-theme'],
     });
-  }
-
-  private detectCodeLanguage(codeElement: HTMLElement): string {
-    const classCandidates = [
-      codeElement.className,
-      codeElement.parentElement?.className || '',
-      codeElement.closest('[class*="highlight-source-"]')?.className || '',
-    ].join(' ').toLowerCase();
-
-    if (classCandidates.includes('highlight-source-shell') || classCandidates.includes('language-shell') || classCandidates.includes('language-bash') || classCandidates.includes('language-terminal') || classCandidates.includes('language-sh')) return 'bash';
-    if (classCandidates.includes('highlight-source-python') || classCandidates.includes('language-python') || classCandidates.includes('language-py')) return 'python';
-    if (classCandidates.includes('highlight-source-typescript') || classCandidates.includes('language-typescript') || classCandidates.includes('language-ts')) return 'typescript';
-    if (classCandidates.includes('highlight-source-tsx') || classCandidates.includes('language-tsx')) return 'tsx';
-    if (classCandidates.includes('highlight-source-jsx') || classCandidates.includes('language-jsx')) return 'jsx';
-    if (classCandidates.includes('highlight-source-javascript') || classCandidates.includes('language-javascript') || classCandidates.includes('language-js')) return 'javascript';
-    if (classCandidates.includes('highlight-source-json') || classCandidates.includes('language-json')) return 'json';
-    if (classCandidates.includes('highlight-source-sql') || classCandidates.includes('language-sql')) return 'sql';
-    if (classCandidates.includes('highlight-source-yaml') || classCandidates.includes('language-yaml') || classCandidates.includes('language-yml')) return 'yaml';
-    if (classCandidates.includes('highlight-text-html') || classCandidates.includes('language-html') || classCandidates.includes('language-markup')) return 'markup';
-    if (classCandidates.includes('highlight-source-css') || classCandidates.includes('language-css')) return 'css';
-    if (classCandidates.includes('highlight-source-markdown') || classCandidates.includes('language-markdown')) return 'markdown';
-    if (classCandidates.includes('highlight-source-swift') || classCandidates.includes('language-swift')) return 'swift';
-    if (classCandidates.includes('highlight-source-go') || classCandidates.includes('language-go')) return 'go';
-    if (classCandidates.includes('highlight-source-rust') || classCandidates.includes('language-rust')) return 'rust';
-    if (classCandidates.includes('highlight-source-c ') || (classCandidates.includes('language-c') && !classCandidates.includes('language-cpp') && !classCandidates.includes('language-c++'))) return 'c';
-    if (classCandidates.includes('highlight-source-cpp') || classCandidates.includes('language-cpp') || classCandidates.includes('language-c++')) return 'cpp';
-    if (classCandidates.includes('highlight-source-java') || classCandidates.includes('language-java')) return 'java';
-    if (classCandidates.includes('highlight-source-ruby') || classCandidates.includes('language-ruby')) return 'ruby';
-    if (classCandidates.includes('highlight-source-php') || classCandidates.includes('language-php')) return 'php';
-    if (classCandidates.includes('highlight-source-kotlin') || classCandidates.includes('language-kotlin')) return 'kotlin';
-
-    return 'none';
   }
 
   /**

@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import LinkRoundedIcon from '@mui/icons-material/LinkRounded';
-import RssFeedRoundedIcon from '@mui/icons-material/RssFeedRounded';
-import ListAltRoundedIcon from '@mui/icons-material/ListAltRounded';
-import BookmarksRoundedIcon from '@mui/icons-material/BookmarksRounded';
-import CheckCircleRoundedIcon from '@mui/icons-material/CheckCircleRounded';
-import ErrorOutlineRoundedIcon from '@mui/icons-material/ErrorOutlineRounded';
-import ChevronRightRoundedIcon from '@mui/icons-material/ChevronRightRounded';
+import {
+  LinkRounded as LinkRoundedIcon,
+  RssFeedRounded as RssFeedRoundedIcon,
+  ListAltRounded as ListAltRoundedIcon,
+  BookmarksRounded as BookmarksRoundedIcon,
+  CheckCircleRounded as CheckCircleRoundedIcon,
+  ErrorOutlineRounded as ErrorOutlineRoundedIcon,
+  ChevronRightRounded as ChevronRightRoundedIcon,
+} from '@/components/common/Icons';
 import { Modal } from '@/components/common/Modal';
 import { useFeedNavigation, useFeedUIActions } from '@/contexts/FeedContext';
 import * as articleStore from '@/stores/articleStore';

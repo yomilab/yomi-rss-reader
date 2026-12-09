@@ -1,27 +1,16 @@
 import type {
   SchedulerBoost,
+  SchedulerNativeCycleFeedPayload,
+  SchedulerNativeCycleFeedResult,
   SchedulerNativeCyclePreviewRequest,
   SchedulerRunPlanOptions,
 } from "@/lib/tauriClient/contracts";
+import { parseStructuredCommandError } from "@/lib/tauriClient/commandError";
 import type { SchedulerCycleScope } from "./feedSchedulerServiceTypes";
 
 export const SCHEDULER_NATIVE_CYCLE_START_EVENT = "scheduler:native-cycle-start";
 export const SCHEDULER_NATIVE_CYCLE_FEED_EVENT = "scheduler:native-cycle-feed";
 export const SCHEDULER_NATIVE_CYCLE_COMPLETE_EVENT = "scheduler:native-cycle-complete";
-
-export interface SchedulerNativeCycleStartPayload {
-  queuedCount: number;
-  feedIds: string[];
-  cycleId?: string;
-}
-
-export interface SchedulerNativeCycleFeedPayload {
-  feedId: string;
-  insertedCount?: number;
-  error?: string;
-  cycleId?: string;
-  requestId?: string;
-}
 
 export function isNativeFeedIngestionEnabled(): boolean {
   return import.meta.env.VITE_KIJI_NATIVE_FEED_INGESTION !== "0";
@@ -61,6 +50,7 @@ export function buildNativeCycleRequest(input: {
   concurrency: number;
   now?: number;
   cycleId?: string;
+  background?: boolean;
 }): SchedulerNativeCyclePreviewRequest {
   return {
     boosts: buildNativeCycleBoosts(input.boosts),
@@ -74,17 +64,22 @@ export function buildNativeCycleRequest(input: {
     concurrency: input.concurrency,
     execute: true,
     cycleId: input.cycleId,
+    background: input.background,
   };
 }
 
-export function collectFeedIdsNeedingCountSync(
-  feedResults: Array<{ feedId: string; status: string; insertedCount?: number }>,
-): string[] {
-  const feedIds = new Set<string>();
-  for (const result of feedResults) {
-    if (result.status === "changed") {
-      feedIds.add(result.feedId);
-    }
+export function getCommittedFeedCounts({ feedId, articleCount, unreadCount }: SchedulerNativeCycleFeedPayload) {
+  if (typeof articleCount === "number" && typeof unreadCount === "number") {
+    return { feedId, articleCount, unreadCount };
   }
-  return [...feedIds];
+  return undefined;
+}
+
+export function isFeedRefreshCancelled(error: unknown): boolean {
+  return (error instanceof Error && error.name === "AbortError")
+    || parseStructuredCommandError(error)?.code === "FEED_REQUEST_CANCELLED";
+}
+
+export function isNativeFeedResultCancelled(result: Partial<SchedulerNativeCycleFeedResult>): boolean {
+  return result.status === "cancelled" || isFeedRefreshCancelled(result.error);
 }

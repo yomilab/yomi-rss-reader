@@ -47,7 +47,7 @@ export class FeedDiscoveryCancelledError extends Error {
 
 export interface FeedDiscoveryDeps {
   fetchText: (url: string) => Promise<{ notModified: boolean; data?: string; etag?: string; lastModified?: string }>;
-  parse: (text: string, url: string) => NonNullable<FeedFetchResult['items']>;
+  parse: (text: string, url: string) => NonNullable<FeedFetchResult['items']> | Promise<NonNullable<FeedFetchResult['items']>>;
 }
 
 const defaultDeps: FeedDiscoveryDeps = {
@@ -57,11 +57,11 @@ const defaultDeps: FeedDiscoveryDeps = {
 
 type FeedResponse = Awaited<ReturnType<FeedDiscoveryDeps['fetchText']>>;
 
-const toFeedResult = (
+const toFeedResult = async (
   deps: FeedDiscoveryDeps,
   feedUrl: string,
   response: FeedResponse,
-): Extract<FeedDiscoveryResult, { kind: 'feed' }> => {
+): Promise<Extract<FeedDiscoveryResult, { kind: 'feed' }>> => {
   if (response.notModified || !response.data) {
     throw new Error('Received empty response from feed URL');
   }
@@ -71,7 +71,7 @@ const toFeedResult = (
     fetchResult: {
       notModified: false,
       data: response.data,
-      items: deps.parse(response.data, feedUrl),
+      items: await deps.parse(response.data, feedUrl),
       etag: response.etag,
       lastModified: response.lastModified,
     },
@@ -305,13 +305,17 @@ export const discoverFeeds = async (
     return result;
   };
 
-  const toFeed = (feedUrl: string, response: FeedResponse) => toFeedResult(deps, feedUrl, response);
+  const toFeed = async (feedUrl: string, response: FeedResponse) => {
+    const result = await toFeedResult(deps, feedUrl, response);
+    if (!isCurrent()) throw new FeedDiscoveryCancelledError();
+    return result;
+  };
 
   // Fetch and parse a guessed address; a miss is quiet (null).
   const tryFeed = async (feedUrl: string): Promise<FeedDiscoveryResult | null> => {
     if (requestsLeft <= 0) return null;
     try {
-      return toFeed(feedUrl, await fetchText(feedUrl));
+      return await toFeed(feedUrl, await fetchText(feedUrl));
     } catch (error) {
       if (error instanceof FeedDiscoveryCancelledError) throw error;
       return null;
@@ -332,8 +336,9 @@ export const discoverFeeds = async (
 
   if (!looksLikeHtml(text)) {
     try {
-      return toFeed(pageUrl, page);
+      return await toFeed(pageUrl, page);
     } catch (parseError) {
+      if (parseError instanceof FeedDiscoveryCancelledError) throw parseError;
       if (!looksLikeHtmlAnywhere(text)) throw parseError;
     }
   }
@@ -383,5 +388,7 @@ export const fetchChosenFeed = async (
   const deps = options.deps ?? defaultDeps;
   const response = await deps.fetchText(feedUrl);
   if (options.isCurrent && !options.isCurrent()) throw new FeedDiscoveryCancelledError();
-  return toFeedResult(deps, feedUrl, response);
+  const result = await toFeedResult(deps, feedUrl, response);
+  if (options.isCurrent && !options.isCurrent()) throw new FeedDiscoveryCancelledError();
+  return result;
 };

@@ -10,8 +10,14 @@ import { tauriClient } from "../../lib/tauriClient";
 import { feedRefreshActivity } from "./feedRefreshActivity";
 import { feedRefreshCoordinator } from "./feedRefreshCoordinator";
 import { feedsFetcher, parseFeed } from "./feedsFetcher";
-import { isNativeFeedIngestionEnabled } from "../scheduler/nativeSchedulerCycle";
+import {
+  getCommittedFeedCounts,
+  isFeedRefreshCancelled,
+  isNativeFeedIngestionEnabled,
+  isNativeFeedResultCancelled,
+} from "../scheduler/nativeSchedulerCycle";
 import { runNativeFeedRefresh } from "../scheduler/nativeFeedRefresh";
+import { feedLibraryMutationBus } from "../ui/feedLibraryMutationBus";
 import type { Feed } from "./types";
 
 export type { Feed } from "./types";
@@ -133,48 +139,32 @@ class FeedsManager {
     options: { signal?: AbortSignal; force?: boolean } = {},
   ): Promise<RefreshFeedResult> {
     return feedRefreshCoordinator.run(id, async () => {
-      const feed = await this.requireFeed(id);
-
       if (isNativeFeedIngestionEnabled()) {
-        try {
-          const nativeResult = await runNativeFeedRefresh({
-            feedIds: [id],
-            forceRefreshFeedIds: options.force ? new Set([id]) : undefined,
-            signal: options.signal,
-            activityKind: 'foreground',
-          });
-          const feedResult = nativeResult.feedResults.find((result) => result.feedId === id);
-          if (feedResult?.error) {
-            throw new Error(feedResult.error);
-          }
-
-          const articleCount = await articleStore.getArticleCount(id);
-          const unreadCount = await articleStore.getUnreadCount(id);
-          await feedStore.update(id, {
-            lastFetched: new Date(),
-            lastFailedFetchAt: undefined,
-            consecutiveFailures: 0,
-            articleCount,
-            unreadCount,
-          });
-
-          return {
-            feedId: id,
-            notModified: feedResult?.status === 'not-modified',
-            insertedCount: nativeResult.insertedByFeedId.get(id) ?? 0,
-          };
-        } catch (error) {
-          const aborted = error instanceof Error && error.name === "AbortError";
-          if (!aborted) {
-            await feedStore.update(id, {
-              lastFailedFetchAt: new Date(),
-              consecutiveFailures: (feed.consecutiveFailures ?? 0) + 1,
-            });
-          }
-          throw error;
+        const nativeResult = await runNativeFeedRefresh({
+          feedIds: [id],
+          forceRefreshFeedIds: options.force ? new Set([id]) : undefined,
+          signal: options.signal,
+          activityKind: 'foreground',
+        });
+        const feedResult = nativeResult.feedResults.find((result) => result.feedId === id);
+        if (!feedResult) {
+          // A feed can be absent from the execution plan during backoff.
+          await this.requireFeed(id);
+        } else if (isNativeFeedResultCancelled(feedResult)) {
+          throw new DOMException("Feed refresh was aborted", "AbortError");
+        } else if (feedResult.error) {
+          throw new Error(feedResult.error);
         }
+
+        const insertedCount = nativeResult.insertedByFeedId.get(id) ?? 0;
+        const counts = feedResult && getCommittedFeedCounts(feedResult);
+        if (insertedCount > 0 && counts) {
+          feedLibraryMutationBus.publishFeedsCountsUpdated([counts]);
+        }
+        return { feedId: id, notModified: feedResult?.status === 'not-modified', insertedCount };
       }
 
+      const feed = await this.requireFeed(id);
       try {
         const networkResult = await feedRefreshActivity.track(id, () =>
           feedsFetcher.fetchFeedNetworkWithCache(feed.url, {
@@ -195,7 +185,7 @@ class FeedsManager {
           return { feedId: id, notModified: true, insertedCount: 0 };
         }
 
-        const items = parseFeed(networkResult.data, feed.url);
+        const items = await parseFeed(networkResult.data, feed.url, options.signal);
         const articles = await convertFeedItemsToArticles(items, {
           feedId: id,
           feedUrl: feed.url,
@@ -218,8 +208,7 @@ class FeedsManager {
 
         return { feedId: id, notModified: false, insertedCount };
       } catch (error) {
-        const aborted = error instanceof Error && error.name === "AbortError";
-        if (!aborted) {
+        if (!isFeedRefreshCancelled(error)) {
           await feedStore.update(id, {
             lastFailedFetchAt: new Date(),
             consecutiveFailures: (feed.consecutiveFailures ?? 0) + 1,

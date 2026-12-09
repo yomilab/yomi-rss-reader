@@ -110,6 +110,8 @@ export class SourceSwitchLifecycle {
     }
     this.timers.clear();
     this.supersedeHandlers.clear();
+    this.abortController?.abort();
+    this.abortController = null;
   }
 
   private cancelCurrentAttempt(): void {

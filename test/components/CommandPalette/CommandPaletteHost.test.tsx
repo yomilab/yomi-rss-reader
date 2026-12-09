@@ -16,6 +16,7 @@ const overlay = {
 };
 const refreshFeed = vi.fn(async () => {});
 const setTheme = vi.fn();
+let theme = 'light';
 const callOrder: string[] = [];
 
 vi.mock('@/contexts/FeedContext', () => ({
@@ -25,8 +26,13 @@ vi.mock('@/contexts/FeedContext', () => ({
 }));
 
 vi.mock('@/contexts/ThemeContext', () => ({
-  useTheme: () => ({ theme: 'light', setTheme }),
+  useTheme: () => ({ theme, setTheme }),
 }));
+
+vi.mock('@/components/CommandPalette/commandPaletteModel', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/CommandPalette/commandPaletteModel')>();
+  return { ...actual, buildCommandPaletteEntries: vi.fn(actual.buildCommandPaletteEntries) };
+});
 
 const catalog: CommandPaletteCatalog = {
   smartViews: [{ id: 'unread', visible: true }],
@@ -53,7 +59,7 @@ vi.mock('@/services/ui/openSettingsWindow', () => ({ openSettingsWindow: vi.fn(a
 vi.mock('@/services/logger', () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
 import { CommandPaletteHost } from '@/components/CommandPalette/CommandPaletteHost';
-import { COMMAND_PALETTE_RECENT_STORAGE_KEY } from '@/components/CommandPalette/commandPaletteModel';
+import { buildCommandPaletteEntries, COMMAND_PALETTE_RECENT_STORAGE_KEY } from '@/components/CommandPalette/commandPaletteModel';
 import { isOpenCommandPaletteShortcut } from '@/services/shortcuts/shortcutService';
 import { subscribeArticleViewCommand } from '@/services/ui/articleViewCommandBus';
 
@@ -79,6 +85,8 @@ const typeQuery = (value: string) => {
 
 describe('CommandPaletteHost', () => {
   beforeEach(() => {
+    theme = 'light';
+    vi.mocked(buildCommandPaletteEntries).mockClear();
     overlay.articleViewOverlayPhase = 'closed';
     navigation.selectedSmartView = null;
     callOrder.length = 0;
@@ -112,6 +120,7 @@ describe('CommandPaletteHost', () => {
     before.focus();
 
     openPalette();
+    await screen.findByRole('combobox');
     expect(palette()).not.toBeNull();
     expect(document.activeElement).toBe(screen.getByRole('combobox'));
 
@@ -120,9 +129,31 @@ describe('CommandPaletteHost', () => {
     expect(document.activeElement).toBe(before);
 
     openPalette({ ctrlKey: true });
+    await screen.findByRole('combobox');
     expect(palette()).not.toBeNull();
     pressKey('k', { metaKey: true });
     expect(palette()).toBeNull();
+  });
+
+  it('builds entries only while open, including after a catalog has been loaded', async () => {
+    const { rerender } = render(<CommandPaletteHost />);
+    expect(buildCommandPaletteEntries).not.toHaveBeenCalled();
+    openPalette();
+    await screen.findByText('Design Systems Weekly');
+    expect(buildCommandPaletteEntries).toHaveBeenCalled();
+    pressKey('Escape');
+    vi.mocked(buildCommandPaletteEntries).mockClear();
+
+    theme = 'dark';
+    rerender(<CommandPaletteHost />);
+    overlay.articleViewOverlayPhase = 'open';
+    rerender(<CommandPaletteHost />);
+    navigation.selectedSmartView = 'saved';
+    rerender(<CommandPaletteHost />);
+    expect(buildCommandPaletteEntries).not.toHaveBeenCalled();
+
+    openPalette();
+    expect(buildCommandPaletteEntries).toHaveBeenCalledTimes(1);
   });
 
   it('does not open while typing in another field or over the Add Feeds modal', () => {
@@ -148,11 +179,12 @@ describe('CommandPaletteHost', () => {
     expect(palette()).toBeNull();
   });
 
-  it('keeps other shortcuts quiet while open', () => {
+  it('keeps other shortcuts quiet while open', async () => {
     const behind = vi.fn();
     window.addEventListener('keydown', behind);
     render(<CommandPaletteHost />);
     openPalette();
+    await screen.findByRole('combobox');
     behind.mockClear();
     pressKey('j', {}, screen.getByRole('combobox'));
     expect(behind).not.toHaveBeenCalled();
@@ -163,6 +195,7 @@ describe('CommandPaletteHost', () => {
     overlay.articleViewOverlayPhase = 'open';
     render(<CommandPaletteHost />);
     openPalette();
+    await screen.findByRole('combobox');
 
     typeQuery('w');
     expect(rowKeys()[0]).toBe('feed:feed-world');
@@ -191,15 +224,17 @@ describe('CommandPaletteHost', () => {
     });
   });
 
-  it('picks stations and unstationed feeds the way the sidebar does, and ranks the last pick first', () => {
+  it('picks stations and unstationed feeds the way the sidebar does, and ranks the last pick first', async () => {
     render(<CommandPaletteHost />);
     openPalette();
+    await screen.findByRole('combobox');
     typeQuery('design');
     pressKey('Enter');
     expect(navigation.selectTag).toHaveBeenCalledWith('Design', {}, ['feed-design']);
     expect(overlay.requestCloseArticle).not.toHaveBeenCalled();
 
     openPalette();
+    await screen.findByRole('combobox');
     typeQuery('world');
     pressKey('Enter');
     expect(navigation.selectFeed).toHaveBeenCalledWith(
@@ -210,14 +245,16 @@ describe('CommandPaletteHost', () => {
     );
 
     openPalette();
+    await screen.findByRole('combobox');
     expect(rowKeys().slice(0, 2)).toEqual(['feed:feed-world', 'station:Design']);
   });
 
-  it('offers reader mode only over an open article and sends it to the article view', () => {
+  it('offers reader mode only over an open article and sends it to the article view', async () => {
     const received: string[] = [];
     const unsubscribe = subscribeArticleViewCommand((command) => received.push(command));
     render(<CommandPaletteHost />);
     openPalette();
+    await screen.findByRole('combobox');
     typeQuery('reader');
     expect(rowKeys()).toEqual([]);
     pressKey('Escape');
@@ -226,6 +263,7 @@ describe('CommandPaletteHost', () => {
     overlay.articleViewOverlayPhase = 'open';
     render(<CommandPaletteHost />);
     openPalette();
+    await screen.findByRole('combobox');
     typeQuery('reader');
     expect(rowKeys()).toEqual(['action:toggle-reader-mode']);
     pressKey('Enter');
@@ -234,14 +272,16 @@ describe('CommandPaletteHost', () => {
     unsubscribe();
   });
 
-  it('runs actions', () => {
+  it('runs actions', async () => {
     render(<CommandPaletteHost />);
     openPalette();
+    await screen.findByRole('combobox');
     typeQuery('refresh');
     pressKey('Enter');
     expect(refreshFeed).toHaveBeenCalledTimes(1);
 
     openPalette();
+    await screen.findByRole('combobox');
     typeQuery('theme dark');
     pressKey('Enter');
     expect(setTheme).toHaveBeenCalledWith('dark');

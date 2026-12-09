@@ -51,6 +51,9 @@ const RECENT_INTERACTION_LIMIT = 30;
 const SUSPECTED_INTERACTION_LOOKBACK_MS = 1_000;
 const SUSPECTED_INTERACTION_LOOKAHEAD_MS = 200;
 const RECENT_INTERACTION_FALLBACK_WINDOW_MS = 4_000;
+const WEBKIT_IDLE_TIMER_INTERVAL_MS = 1_000;
+const WEBKIT_IDLE_TIMER_JITTER_MS = 100;
+const MAIN_PROCESS_SNAPSHOT_COOLDOWN_MS = 10_000;
 const SLOW_INTERACTION_FRAME_MS = 120;
 const LOGGED_INTERACTION_EVENT_TYPES = new Set<RendererInteractionEventType>([
   'pointerdown',
@@ -119,7 +122,10 @@ let heartbeatTimerId: number | null = null;
 let longTaskObserver: PerformanceObserver | null = null;
 let nextInteractionId = 1;
 let lastHeartbeatAtMs = performance.now();
-let reportingFreeze = false;
+let lastInteractionAtMs = -Infinity;
+let lastMainProcessSnapshotAtMs = -Infinity;
+let mainProcessSnapshotPending = false;
+let windowFocused = false;
 let windowRole = 'main';
 const recentInteractions: RendererInteractionRecord[] = [];
 
@@ -136,11 +142,17 @@ const getRendererHeapSnapshot = (): RendererHeapSnapshot | null => {
   };
 };
 
-const requestMainProcessSnapshot = async (): Promise<MainProcessPerfSnapshot | null> => {
-  if (!window.kijiAPI?.perfSnapshot) {
+const requestMainProcessSnapshot = async (nowMs: number): Promise<MainProcessPerfSnapshot | null> => {
+  if (
+    !window.kijiAPI?.perfSnapshot
+    || mainProcessSnapshotPending
+    || nowMs - lastMainProcessSnapshotAtMs < MAIN_PROCESS_SNAPSHOT_COOLDOWN_MS
+  ) {
     return null;
   }
 
+  lastMainProcessSnapshotAtMs = nowMs;
+  mainProcessSnapshotPending = true;
   try {
     return await window.kijiAPI.perfSnapshot();
   } catch (error) {
@@ -151,6 +163,8 @@ const requestMainProcessSnapshot = async (): Promise<MainProcessPerfSnapshot | n
       error,
     });
     return null;
+  } finally {
+    mainProcessSnapshotPending = false;
   }
 };
 
@@ -385,9 +399,15 @@ const logInteractionEvent = (record: RendererInteractionRecord): void => {
 };
 
 const captureInteractionEvent = (event: Event): void => {
-  const record = buildInteractionRecord(event, performance.now());
+  const nowMs = performance.now();
+  const record = buildInteractionRecord(event, nowMs);
   if (!record) {
     return;
+  }
+
+  if (document.visibilityState === 'visible') {
+    lastInteractionAtMs = nowMs;
+    armHeartbeat();
   }
 
   recentInteractions.push(record);
@@ -398,7 +418,9 @@ const captureInteractionEvent = (event: Event): void => {
   logInteractionEvent(record);
 };
 
-const shouldMonitorRendererFreeze = (): boolean => document.visibilityState === 'visible';
+const shouldMonitorRendererFreeze = (): boolean => (
+  heartbeatTimerId !== null && document.visibilityState === 'visible'
+);
 
 export const shouldSuppressRendererSuspendStall = (stallDurationMs: number): boolean => (
   stallDurationMs >= RENDERER_SUSPEND_STALL_THRESHOLD_MS
@@ -408,61 +430,109 @@ export const shouldSuppressRendererSuspendStall = (stallDurationMs: number): boo
 /** @deprecated Use shouldSuppressRendererSuspendStall */
 export const isRendererSuspendStall = shouldSuppressRendererSuspendStall;
 
-const reportRendererFreeze = async (stallDurationMs: number, detectedAtMs: number): Promise<void> => {
-  if (!shouldMonitorRendererFreeze()) {
-    return;
-  }
-
-  const severity = getRendererFreezeSeverity(stallDurationMs);
-  if (!severity || reportingFreeze) {
-    return;
-  }
-
-  reportingFreeze = true;
-  try {
-    const recent = getRecentInteractionsForFreeze(recentInteractions, detectedAtMs, stallDurationMs);
-    const suspectedInteraction = selectSuspectedInteraction(recent, detectedAtMs, stallDurationMs);
-    const mainProcessSnapshot = await requestMainProcessSnapshot();
-
-    logger.warn('InteractionFreezeWatchdog', 'Renderer event-loop freeze detected', {
-      event: 'interaction-freeze-detected',
-      processRole: 'renderer',
-      windowRole,
-      severity,
-      stallDurationMs: roundPerformanceValue(stallDurationMs),
-      heartbeatIntervalMs: RENDERER_FREEZE_HEARTBEAT_INTERVAL_MS,
-      blockedSincePerformanceMs: roundPerformanceValue(detectedAtMs - stallDurationMs),
-      detectedAtPerformanceMs: roundPerformanceValue(detectedAtMs),
-      suspectedInteraction,
-      recentInteractions: recent.slice(-6),
-      activeInteractions: getActiveInteractionPerformanceRecords(),
-      rendererHeap: getRendererHeapSnapshot(),
-      mainProcessSnapshot,
-      renderer: {
-        hardwareConcurrency: navigator.hardwareConcurrency ?? null,
-        deviceMemoryGb: (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? null,
-        visibilityState: document.visibilityState,
-      },
-      specialInteractionLog: true,
-      requiresDebugging: true,
-      freezeDetected: true,
-    });
-  } finally {
-    reportingFreeze = false;
-  }
+const reportRendererFreeze = async (
+  severity: RendererFreezeSeverity,
+  stallDurationMs: number,
+  detectedAtMs: number,
+  activeInteractions: ReturnType<typeof getActiveInteractionPerformanceRecords>,
+): Promise<void> => {
+  const recent = getRecentInteractionsForFreeze(recentInteractions, detectedAtMs, stallDurationMs);
+  const renderer = {
+    hardwareConcurrency: navigator.hardwareConcurrency ?? null,
+    deviceMemoryGb: (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? null,
+    visibilityState: document.visibilityState,
+  };
+  const context = {
+    event: 'interaction-freeze-detected',
+    processRole: 'renderer',
+    windowRole,
+    severity,
+    stallDurationMs: roundPerformanceValue(stallDurationMs),
+    heartbeatIntervalMs: RENDERER_FREEZE_HEARTBEAT_INTERVAL_MS,
+    blockedSincePerformanceMs: roundPerformanceValue(detectedAtMs - stallDurationMs),
+    detectedAtPerformanceMs: roundPerformanceValue(detectedAtMs),
+    suspectedInteraction: selectSuspectedInteraction(recent, detectedAtMs, stallDurationMs),
+    recentInteractions: recent.slice(-6),
+    activeInteractions,
+    rendererHeap: getRendererHeapSnapshot(),
+    renderer,
+    specialInteractionLog: true,
+    requiresDebugging: true,
+    freezeDetected: true,
+  };
+  const mainProcessSnapshot = await requestMainProcessSnapshot(detectedAtMs);
+  logger.warn('InteractionFreezeWatchdog', 'Renderer event-loop freeze detected', {
+    ...context,
+    mainProcessSnapshot,
+  });
 };
 
 const handleHeartbeat = (): void => {
-  const nowMs = performance.now();
-  const stallDurationMs = nowMs - lastHeartbeatAtMs - RENDERER_FREEZE_HEARTBEAT_INTERVAL_MS;
-  lastHeartbeatAtMs = nowMs;
-
-  if (shouldSuppressRendererSuspendStall(stallDurationMs)) {
+  if (!shouldMonitorRendererFreeze()) {
+    pauseHeartbeat();
     return;
   }
 
-  if (shouldMonitorRendererFreeze() && getRendererFreezeSeverity(stallDurationMs)) {
-    void reportRendererFreeze(stallDurationMs, nowMs);
+  const nowMs = performance.now();
+  const heartbeatGapMs = nowMs - lastHeartbeatAtMs;
+  const stallDurationMs = heartbeatGapMs - RENDERER_FREEZE_HEARTBEAT_INTERVAL_MS;
+  lastHeartbeatAtMs = nowMs;
+  const severity = getRendererFreezeSeverity(stallDurationMs);
+  // Check recency at the missed beat so a long stall cannot age out the
+  // interaction that preceded it.
+  const recentlyInteracted = nowMs - Math.max(0, stallDurationMs) - lastInteractionAtMs
+    <= RECENT_INTERACTION_FALLBACK_WINDOW_MS;
+  if (!severity && (windowFocused || recentlyInteracted)) {
+    return;
+  }
+
+  const activeInteractions = getActiveInteractionPerformanceRecords();
+  const hasForegroundInteraction = recentlyInteracted || activeInteractions.length > 0;
+  if (!windowFocused && !hasForegroundInteraction) {
+    pauseHeartbeat();
+    return;
+  }
+
+  const idleTimerClamping = !hasForegroundInteraction
+    && Math.abs(heartbeatGapMs - WEBKIT_IDLE_TIMER_INTERVAL_MS) <= WEBKIT_IDLE_TIMER_JITTER_MS;
+  if (severity && !idleTimerClamping) {
+    void reportRendererFreeze(severity, stallDurationMs, nowMs, activeInteractions);
+  }
+};
+
+const pauseHeartbeat = (): void => {
+  if (heartbeatTimerId !== null) {
+    window.clearInterval(heartbeatTimerId);
+    heartbeatTimerId = null;
+  }
+};
+
+const armHeartbeat = (): void => {
+  if (heartbeatTimerId === null && document.visibilityState === 'visible') {
+    lastHeartbeatAtMs = performance.now();
+    longTaskObserver?.takeRecords();
+    heartbeatTimerId = window.setInterval(handleHeartbeat, RENDERER_FREEZE_HEARTBEAT_INTERVAL_MS);
+  }
+};
+
+const handleFocus = (): void => {
+  windowFocused = true;
+  pauseHeartbeat();
+  armHeartbeat();
+};
+
+const handleBlur = (): void => {
+  windowFocused = false;
+  lastInteractionAtMs = -Infinity;
+  pauseHeartbeat();
+};
+
+const handleVisibilityChange = (): void => {
+  pauseHeartbeat();
+  lastInteractionAtMs = -Infinity;
+  windowFocused = document.hasFocus();
+  if (windowFocused) {
+    armHeartbeat();
   }
 };
 
@@ -516,22 +586,24 @@ export const installInteractionFreezeWatchdog = (role: string): void => {
 
   installed = true;
   windowRole = role;
-  lastHeartbeatAtMs = performance.now();
 
   for (const eventType of INTERACTION_EVENT_TYPES) {
     window.addEventListener(eventType, captureInteractionEvent, { capture: true, passive: true });
   }
 
-  heartbeatTimerId = window.setInterval(handleHeartbeat, RENDERER_FREEZE_HEARTBEAT_INTERVAL_MS);
   installLongTaskObserver();
+  window.addEventListener('focus', handleFocus);
+  window.addEventListener('blur', handleBlur);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  handleVisibilityChange();
   window.addEventListener('beforeunload', stopInteractionFreezeWatchdog, { once: true });
 };
 
 export const stopInteractionFreezeWatchdog = (): void => {
-  if (heartbeatTimerId !== null) {
-    window.clearInterval(heartbeatTimerId);
-    heartbeatTimerId = null;
-  }
+  pauseHeartbeat();
+  window.removeEventListener('focus', handleFocus);
+  window.removeEventListener('blur', handleBlur);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
 
   for (const eventType of INTERACTION_EVENT_TYPES) {
     window.removeEventListener(eventType, captureInteractionEvent, { capture: true });
@@ -545,7 +617,8 @@ export const stopInteractionFreezeWatchdog = (): void => {
 
 export const resetInteractionFreezeWatchdogForTests = (): void => {
   stopInteractionFreezeWatchdog();
-  reportingFreeze = false;
+  lastMainProcessSnapshotAtMs = -Infinity;
+  mainProcessSnapshotPending = false;
   windowRole = 'main';
   nextInteractionId = 1;
   recentInteractions.length = 0;

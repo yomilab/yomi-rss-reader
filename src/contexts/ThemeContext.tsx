@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useRef, ReactNode, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useLayoutEffect, useRef, ReactNode, useCallback, useMemo } from 'react';
 import {
   settingsManager,
   DEFAULT_SETTINGS,
@@ -6,7 +6,7 @@ import {
   resolveThemedFontFamilies,
   resolveThemedReadingLayout,
 } from '@/services/settings';
-import type { Theme, UiThemeVariant, FontFamilySettings, ReadingLayoutSettings } from '@/services/settings';
+import type { Theme, UiThemeVariant, FontFamilySettings, ReadingLayoutSettings, UserSettings } from '@/services/settings';
 import { applyFontFamiliesToRoot, applyReadingLayoutToRoot, applySurfaceFillOpacityToRoot } from '@/services/settings/styleVariables';
 import { isSurfaceFillDragging } from '@/services/settings/surfaceFillOpacity';
 import { loadFontsFromFamilyString } from '@/utils/googleFonts';
@@ -42,24 +42,35 @@ export interface ReaderAccent {
 
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
-interface ThemeProviderProps {
-  children: ReactNode;
+const getSystemTheme = (): 'light' | 'dark' => (
+  window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+);
+
+const resolveTheme = (theme: Theme): 'light' | 'dark' => theme === 'auto' ? getSystemTheme() : theme;
+
+function matchesSettingsPatch<T extends object>(current: T | null, patch: Partial<T>): boolean {
+  return current !== null && (Object.keys(patch) as Array<keyof T>)
+    .every((key) => Object.is(current[key], patch[key]));
 }
 
-export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
-  const [theme, setThemeState] = useState<Theme>(DEFAULT_SETTINGS.theme);
-  const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>(() => (
-    window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-  ));
-  const [isInitialized, setIsInitialized] = useState(false);
+interface ThemeProviderProps {
+  children: ReactNode;
+  initialSettings?: UserSettings;
+}
+
+export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children, initialSettings }) => {
+  const initial = initialSettings ?? DEFAULT_SETTINGS;
+  const [theme, setThemeState] = useState<Theme>(initial.theme);
+  const [effectiveTheme, setEffectiveTheme] = useState(() => resolveTheme(initial.theme));
+  const [isInitialized, setIsInitialized] = useState(initialSettings !== undefined);
   const [fontFamilies, setFontFamilies] = useState<FontFamilySettings>(
-    DEFAULT_SETTINGS.fontFamilies
+    initial.fontFamilies
   );
   const [readingLayout, setReadingLayout] = useState<ReadingLayoutSettings>(
-    DEFAULT_SETTINGS.readingLayout
+    initial.readingLayout
   );
-  const [uiThemeVariant, setUiThemeVariant] = useState<UiThemeVariant>(DEFAULT_SETTINGS.uiThemeVariant);
-  const [readerTheme, setReaderTheme] = useState<string>(DEFAULT_SETTINGS.readerTheme);
+  const [uiThemeVariant, setUiThemeVariant] = useState<UiThemeVariant>(initial.uiThemeVariant);
+  const [readerTheme, setReaderTheme] = useState<string>(initial.readerTheme);
   const [appliesReaderTheme] = useState(appliesReaderThemeToWindow);
   // One theme for both schemes; reader-themes.css picks its light or dark version.
   // Presets are module constants, so this reference is stable across renders.
@@ -67,45 +78,70 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
     ? resolveActiveReaderTheme(readerTheme)
     : undefined;
   const selectedReaderThemeId = resolveActiveReaderTheme(readerTheme)?.id;
-  const skipInitialThemePersistRef = useRef(true);
+  const persistedThemeRef = useRef<Theme>(initial.theme);
+  const fontFamiliesRef = useRef<FontFamilySettings | null>(initialSettings?.fontFamilies ?? null);
+  const readingLayoutRef = useRef<ReadingLayoutSettings | null>(initialSettings?.readingLayout ?? null);
+  const appearanceWriteRef = useRef(Promise.resolve());
 
-  const getSystemTheme = (): 'light' | 'dark' => (
-    window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-  );
+  const applyFontSettings = useCallback((fonts: FontFamilySettings) => {
+    if (matchesSettingsPatch(fontFamiliesRef.current, fonts)) return;
+    fontFamiliesRef.current = fonts;
+    setFontFamilies(fonts);
+  }, []);
 
-  const resolveTheme = (themeMode: Theme): 'light' | 'dark' => {
-    if (themeMode === 'auto') {
-      return getSystemTheme();
-    }
-    return themeMode;
-  };
+  const applyLayoutSettings = useCallback((layout: ReadingLayoutSettings) => {
+    if (matchesSettingsPatch(readingLayoutRef.current, layout)) return;
+    readingLayoutRef.current = layout;
+    setReadingLayout(layout);
+  }, []);
+
+  useEffect(() => {
+    const updateWindowVisibility = () => {
+      document.documentElement.dataset.windowHidden = document.hidden ? 'true' : 'false';
+    };
+    updateWindowVisibility();
+    document.addEventListener('visibilitychange', updateWindowVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', updateWindowVisibility);
+      delete document.documentElement.dataset.windowHidden;
+    };
+  }, []);
 
   // Initialize theme, fonts, and reading layout from persisted settings.
   useEffect(() => {
+    if (initialSettings) {
+      applySurfaceFillOpacityToRoot(initialSettings.surfaceFillOpacity);
+      return;
+    }
+    let disposed = false;
     const initializeSettings = async () => {
       try {
         // One settings load covers theme, fonts, and reading layout; the
         // per-field getters each issue a separate native IPC round-trip.
         const settings = await settingsManager.getSettings();
+        if (disposed) return;
+        persistedThemeRef.current = settings.theme;
         setThemeState(settings.theme);
         setEffectiveTheme(resolveTheme(settings.theme));
-        setFontFamilies(settings.fontFamilies);
-        setReadingLayout(settings.readingLayout);
+        applyFontSettings(settings.fontFamilies);
+        applyLayoutSettings(settings.readingLayout);
         setUiThemeVariant(settings.uiThemeVariant);
         setReaderTheme(settings.readerTheme);
         applySurfaceFillOpacityToRoot(settings.surfaceFillOpacity);
       } catch (error) {
+        if (disposed) return;
         console.error('Error loading settings:', error);
         // Fallback to auto mode following system preference
         setThemeState(DEFAULT_SETTINGS.theme);
         setEffectiveTheme(getSystemTheme());
       } finally {
-        setIsInitialized(true);
+        if (!disposed) setIsInitialized(true);
       }
     };
 
     initializeSettings();
-  }, []);
+    return () => { disposed = true; };
+  }, [applyFontSettings, applyLayoutSettings, initialSettings]);
 
   useEffect(() => {
     if (!isInitialized) return;
@@ -114,22 +150,25 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
     setEffectiveTheme(resolvedTheme);
   }, [theme, isInitialized]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isInitialized) return;
 
     document.documentElement.setAttribute('data-theme', effectiveTheme);
     document.documentElement.style.colorScheme = effectiveTheme;
+  }, [effectiveTheme, isInitialized]);
 
+  useEffect(() => {
+    if (!isInitialized) return;
     // Pin the native NSAppearance to the app theme so macOS window vibrancy
     // (sidebar material, menus, chrome) matches even when the system
     // appearance differs; "system" hands control back to macOS in auto mode.
     tauriClient.system.appearance
-      .set({ appearance: theme === 'auto' ? 'system' : effectiveTheme })
+      .set({ appearance: theme === 'auto' ? 'system' : theme })
       .catch((error) => console.error('Error applying native appearance:', error));
-  }, [effectiveTheme, theme, isInitialized]);
+  }, [theme, isInitialized]);
 
   // Apply the surface style variant (modern glass vs classic solid) to the root.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isInitialized) return;
 
     document.documentElement.setAttribute('data-ui-theme', uiThemeVariant);
@@ -137,7 +176,7 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
 
   // Apply the reader theme palette (reader-themes.css keys every token off this attribute).
   const activeReaderThemeId = activeReaderTheme?.id;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isInitialized) return;
 
     if (activeReaderThemeId) {
@@ -193,32 +232,41 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
     );
   }, [readingLayout, activeReaderTheme, isInitialized]);
 
-  const updateFontFamilies = async (fonts: Partial<FontFamilySettings>) => {
+  const enqueueAppearanceWrite = useCallback((write: () => Promise<void>) => {
+    const pending = appearanceWriteRef.current.then(write);
+    appearanceWriteRef.current = pending.catch(() => {});
+    return pending;
+  }, []);
+
+  const updateFontFamilies = useCallback((fonts: Partial<FontFamilySettings>) => enqueueAppearanceWrite(async () => {
+    if (matchesSettingsPatch(fontFamiliesRef.current, fonts)) return;
     try {
       await settingsManager.setFontFamilies(fonts);
-      const updatedFonts = await settingsManager.getFontFamilies();
-      setFontFamilies(updatedFonts);
+      applyFontSettings(await settingsManager.getFontFamilies());
     } catch (error) {
       console.error('Error updating font families:', error);
       throw error;
     }
-  };
+  }), [applyFontSettings, enqueueAppearanceWrite]);
 
-  const updateReadingLayout = async (layout: Partial<ReadingLayoutSettings>) => {
+  const updateReadingLayout = useCallback((layout: Partial<ReadingLayoutSettings>) => enqueueAppearanceWrite(async () => {
+    if (matchesSettingsPatch(readingLayoutRef.current, layout)) return;
     try {
       await settingsManager.setReadingLayout(layout);
-      const updatedReadingLayout = await settingsManager.getReadingLayout();
-      setReadingLayout(updatedReadingLayout);
+      applyLayoutSettings(await settingsManager.getReadingLayout());
     } catch (error) {
       console.error('Error updating reading layout:', error);
       throw error;
     }
-  };
+  }), [applyLayoutSettings, enqueueAppearanceWrite]);
 
   const persistTheme = useCallback(async (nextTheme: Theme) => {
+    const previous = persistedThemeRef.current;
+    persistedThemeRef.current = nextTheme;
     try {
       await settingsManager.setTheme(nextTheme);
     } catch (error) {
+      if (persistedThemeRef.current === nextTheme) persistedThemeRef.current = previous;
       console.error('Error saving theme to settings:', error);
     }
   }, []);
@@ -234,12 +282,7 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
   }, []);
 
   useEffect(() => {
-    if (!isInitialized) return;
-    if (skipInitialThemePersistRef.current) {
-      skipInitialThemePersistRef.current = false;
-      return;
-    }
-    void persistTheme(theme);
+    if (isInitialized && theme !== persistedThemeRef.current) void persistTheme(theme);
   }, [theme, isInitialized, persistTheme]);
 
   // Listen for system theme changes while in auto mode
@@ -263,10 +306,11 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
       try {
         console.log('[ThemeContext] Settings changed, reloading appearance settings...');
         const settings = await settingsManager.getSettings();
+        persistedThemeRef.current = settings.theme;
         setThemeState(settings.theme);
         setEffectiveTheme(resolveTheme(settings.theme));
-        setFontFamilies(settings.fontFamilies);
-        setReadingLayout(settings.readingLayout);
+        applyFontSettings(settings.fontFamilies);
+        applyLayoutSettings(settings.readingLayout);
         setUiThemeVariant(settings.uiThemeVariant);
         setReaderTheme(settings.readerTheme);
         if (!isSurfaceFillDragging()) {
@@ -278,24 +322,25 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
     };
 
     return window.kijiAPI.onSettingsChanged(handleSettingsChanged);
-  }, []);
+  }, [applyFontSettings, applyLayoutSettings]);
 
   const readerAccent = useMemo<ReaderAccent | null>(() => (
     selectedReaderThemeId ? { themeId: selectedReaderThemeId, scheme: effectiveTheme } : null
   ), [effectiveTheme, selectedReaderThemeId]);
 
+  const value = useMemo<ThemeContextType>(() => ({
+    theme,
+    toggleTheme,
+    setTheme,
+    fontFamilies,
+    updateFontFamilies,
+    readingLayout,
+    updateReadingLayout,
+    readerAccent,
+  }), [theme, toggleTheme, setTheme, fontFamilies, updateFontFamilies, readingLayout, updateReadingLayout, readerAccent]);
+
   return (
-    <ThemeContext.Provider value={{
-      theme,
-      toggleTheme,
-      setTheme,
-      fontFamilies,
-      updateFontFamilies,
-      readingLayout,
-      updateReadingLayout,
-      readerAccent,
-    }}
-    >
+    <ThemeContext.Provider value={value}>
       {children}
     </ThemeContext.Provider>
   );

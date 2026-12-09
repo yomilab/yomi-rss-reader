@@ -16,6 +16,7 @@ vi.mock("@/lib/tauriClient", () => ({
 vi.mock("@/services/feeds/feedRefreshActivity", () => ({
   feedRefreshActivity: {
     beginQueuedFeeds,
+    noteInteractiveRefreshBackgroundBatch: vi.fn(),
     recordInteractiveRefreshFeedSettled: vi.fn(),
     getSnapshot: vi.fn(() => ({ interactiveRefreshScopeTotal: 0 })),
   },
@@ -123,6 +124,38 @@ describe("nativeFeedRefresh", () => {
     });
 
     expect(beginQueuedFeeds).not.toHaveBeenCalled();
+  });
+
+  it("routes scoped batched progress with committed counts and settles the response tail once", async () => {
+    const { listen } = await import("@tauri-apps/api/event");
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      handlers.set(event, handler as (event: { payload: unknown }) => void);
+      return vi.fn();
+    });
+    let finish!: (value: unknown) => void;
+    previewNativeCycle.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const onFeedComplete = vi.fn();
+    const onFeedSettled = vi.fn();
+    const pending = runNativeFeedRefresh({
+      feedIds: ["feed-1", "feed-2"], cycleId: "native-batch", activityKind: "background",
+      onFeedComplete, onFeedSettled,
+    });
+    await vi.waitFor(() => expect(previewNativeCycle).toHaveBeenCalledWith(expect.objectContaining({ background: true })));
+    const feed = { feedId: "feed-1", status: "changed", insertedCount: 2, articleCount: 4, unreadCount: 0 };
+    const handler = handlers.get("scheduler:native-cycle-feed");
+    handler?.({ payload: { cycleId: "other", feeds: [feed] } });
+    expect(onFeedSettled).not.toHaveBeenCalled();
+
+    handler?.({ payload: { cycleId: "native-batch", feeds: [feed, { ...feed, feedId: "unscoped" }] } });
+    expect(onFeedSettled.mock.calls).toEqual([["feed-1"]]);
+    expect(onFeedComplete).toHaveBeenCalledWith(expect.objectContaining(feed));
+
+    const tail = { feedId: "feed-2", status: "not-modified", insertedCount: 0, articleCount: 1, unreadCount: 0 };
+    finish({ insertedArticles: 2, feedResults: [feed, tail] });
+    const result = await pending;
+    expect(result.feedResults).toEqual([feed, tail]);
+    expect(onFeedSettled.mock.calls).toEqual([["feed-1"], ["feed-2"]]);
   });
 
   it("cancels an in-flight foreground native cycle when the abort signal fires", async () => {

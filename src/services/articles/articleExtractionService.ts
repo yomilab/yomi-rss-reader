@@ -1,5 +1,3 @@
-import { readabilityAdapter } from './extractors/readabilityAdapter';
-import { defuddleAdapter } from './extractors/defuddleAdapter';
 import {
   type ContentParser,
   type ContentParserAdapter,
@@ -12,20 +10,10 @@ import {
 export type { ExtractedArticleContent } from './extractors/types';
 export { type ContentParser, DEFAULT_CONTENT_PARSER, CONTENT_PARSER_VALUES } from './extractors/types';
 
-const ADAPTERS: Record<ContentParser, ContentParserAdapter> = {
-  defuddle: defuddleAdapter,
-  readability: readabilityAdapter,
+const loadAdapter: Record<ContentParser, () => Promise<ContentParserAdapter>> = {
+  defuddle: () => import('./extractors/defuddleAdapter').then((module) => module.defuddleAdapter),
+  readability: () => import('./extractors/readabilityAdapter').then((module) => module.readabilityAdapter),
 };
-
-const resolveAdapter = (parser: ContentParser | undefined): ContentParserAdapter => {
-  if (parser && isContentParser(parser)) {
-    return ADAPTERS[parser];
-  }
-  return ADAPTERS[DEFAULT_CONTENT_PARSER];
-};
-
-const otherAdapter = (primary: ContentParserAdapter): ContentParserAdapter =>
-  primary.id === 'defuddle' ? readabilityAdapter : defuddleAdapter;
 
 // A result only counts when it has readable words. Defuddle can return `<body></body>`
 // for an empty page or just a `<script type="application/json">` blob for Next.js pages.
@@ -45,24 +33,26 @@ export const extractArticleContentFromHtml = async (
   html: string,
   parser?: ContentParser
 ): Promise<ExtractedArticleContent | null> => {
-  const primary = resolveAdapter(parser);
+  const primary = isContentParser(parser) ? parser : DEFAULT_CONTENT_PARSER;
 
   try {
-    const result = await primary.extract(url, html);
+    const adapter = await loadAdapter[primary]();
+    const result = await adapter.extract(url, html);
     if (hasReadableContent(result)) {
       return result;
     }
   } catch (error) {
-    console.warn(`[articleExtraction] ${primary.id} adapter failed; trying alternate adapter`, error);
+    console.warn(`[articleExtraction] ${primary} adapter failed; trying alternate adapter`, error);
   }
 
   // Try the other registered adapter once before giving up.
-  const fallback = otherAdapter(primary);
+  const fallback = primary === 'defuddle' ? 'readability' : 'defuddle';
   try {
-    const result = await fallback.extract(url, html);
+    const adapter = await loadAdapter[fallback]();
+    const result = await adapter.extract(url, html);
     return hasReadableContent(result) ? result : null;
   } catch (error) {
-    console.warn(`[articleExtraction] ${fallback.id} fallback failed`, error);
+    console.warn(`[articleExtraction] ${fallback} fallback failed`, error);
     return null;
   }
 };

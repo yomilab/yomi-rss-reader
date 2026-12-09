@@ -1,13 +1,15 @@
 import React, { useState, useCallback, useMemo, useRef } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import ArrowBackIcon from '@mui/icons-material/ArrowBack';
-import ArchiveOutlinedIcon from '@mui/icons-material/ArchiveOutlined';
-import ArchiveIcon from '@mui/icons-material/Archive';
-import MoreVertIcon from '@mui/icons-material/MoreVert';
-import ArticleIcon from '@mui/icons-material/Article';
-import ArticleOutlinedIcon from '@mui/icons-material/ArticleOutlined';
+import {
+  ArrowBack as ArrowBackIcon,
+  ArchiveOutlined as ArchiveOutlinedIcon,
+  Archive as ArchiveIcon,
+  MoreVert as MoreVertIcon,
+  Article as ArticleIcon,
+  ArticleOutlined as ArticleOutlinedIcon,
+} from '@/components/common/Icons';
 import { motion, AnimatePresence } from 'motion/react';
-import { useFeedNavigation, useFeedCollectionArticles, useFeedCollectionActions, useFeedOverlay, type ArticleListUpdatePayload } from '@/contexts/FeedContext';
+import { useFeedNavigation, useFeedArticleInList, useFeedCollectionActions, useFeedOverlay, type ArticleListUpdatePayload } from '@/contexts/FeedContext';
 import * as articleStore from '@/stores/articleStore';
 import { articlesManager } from '@/services/articles/articlesManager';
 import { articleContentProcessingService } from '@/services/articles/articleContentProcessingService';
@@ -90,6 +92,14 @@ interface ArticleViewProps {
 
 type ArticleDisplayMode = 'basic' | 'reader';
 type ArticleEnclosure = NonNullable<Article['enclosures']>[number];
+
+interface ProcessedArticleBody {
+  key: string;
+  rawHtml: string;
+  html: string;
+}
+
+const noop = () => {};
 
 const STANDALONE_CONTENT_GUARD_THRESHOLD = 400000;
 const ARTICLE_VIEW_TITLE_PRESS_FEEDBACK_MS = 140;
@@ -230,7 +240,7 @@ function useStandaloneArticleBootstrap(params: {
   standalone: boolean;
   propArticle: Article | undefined;
   isTemporaryArticle: boolean;
-  modeRequestVersionRef: React.MutableRefObject<number>;
+  resetReaderForOpen: () => void;
   currentArticleHashRef: React.MutableRefObject<string | null>;
   standaloneSyncedHashRef: React.MutableRefObject<string | null>;
   setIsSaved: React.Dispatch<React.SetStateAction<boolean>>;
@@ -245,7 +255,7 @@ function useStandaloneArticleBootstrap(params: {
     standalone,
     propArticle,
     isTemporaryArticle,
-    modeRequestVersionRef,
+    resetReaderForOpen,
     currentArticleHashRef,
     standaloneSyncedHashRef,
     setIsSaved,
@@ -261,10 +271,15 @@ function useStandaloneArticleBootstrap(params: {
     if (!standalone || !propArticle || isTemporaryArticle) return;
 
     const incomingHash = propArticle.hash;
-    if (standaloneSyncedHashRef.current === incomingHash) return;
+    if (standaloneSyncedHashRef.current === incomingHash) {
+      setArticleToShow((current) => current?.hash === incomingHash && current.content !== propArticle.content
+        ? { ...current, content: propArticle.content }
+        : current);
+      return;
+    }
 
     standaloneSyncedHashRef.current = incomingHash;
-    modeRequestVersionRef.current += 1;
+    resetReaderForOpen();
     currentArticleHashRef.current = incomingHash;
     setIsSaved(getInitialSavedState(propArticle));
     setArticleToShow(propArticle);
@@ -277,7 +292,7 @@ function useStandaloneArticleBootstrap(params: {
     standalone,
     propArticle,
     isTemporaryArticle,
-    modeRequestVersionRef,
+    resetReaderForOpen,
     currentArticleHashRef,
     standaloneSyncedHashRef,
     setIsSaved,
@@ -304,17 +319,9 @@ function useEmbeddedArticleOpenBootstrap(params: {
   setIsSaved: React.Dispatch<React.SetStateAction<boolean>>;
   getInitialSavedState: (article: Article | null | undefined) => boolean;
   setArticleToShow: React.Dispatch<React.SetStateAction<Article | null>>;
-  clearCurrentReaderContent: () => void;
-  setReaderContent: React.Dispatch<React.SetStateAction<ReaderModeContent | null>>;
-  setReaderError: React.Dispatch<React.SetStateAction<ReaderModeFailure | null>>;
-  setReaderLoading: React.Dispatch<React.SetStateAction<boolean>>;
-  setArticleResourceType: React.Dispatch<React.SetStateAction<'html' | 'pdf' | 'unsupported' | null>>;
-  modeRequestVersionRef: React.MutableRefObject<number>;
-  cancelArticleBodyProcessing: () => void;
-  setProcessedArticleBodyHtml: React.Dispatch<React.SetStateAction<string | null>>;
-  setProcessedArticleBodyKey: React.Dispatch<React.SetStateAction<string | null>>;
-  setArticleBodyProcessing: React.Dispatch<React.SetStateAction<boolean>>;
+  resetReaderForOpen: () => void;
   setArticleDisplayMode: React.Dispatch<React.SetStateAction<ArticleDisplayMode>>;
+  setReaderLoading: React.Dispatch<React.SetStateAction<boolean>>;
   setIsTemporaryArticle: React.Dispatch<React.SetStateAction<boolean>>;
   setClipboardError: React.Dispatch<React.SetStateAction<string | null>>;
   markArticleAsReadOnOpen: (article: Article, isFeedLinked: boolean) => Promise<void>;
@@ -332,17 +339,9 @@ function useEmbeddedArticleOpenBootstrap(params: {
     setIsSaved,
     getInitialSavedState,
     setArticleToShow,
-    clearCurrentReaderContent,
-    setReaderContent,
-    setReaderError,
-    setReaderLoading,
-    setArticleResourceType,
-    modeRequestVersionRef,
-    cancelArticleBodyProcessing,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
-    setArticleBodyProcessing,
+    resetReaderForOpen,
     setArticleDisplayMode,
+    setReaderLoading,
     setIsTemporaryArticle,
     setClipboardError,
     markArticleAsReadOnOpen,
@@ -362,8 +361,7 @@ function useEmbeddedArticleOpenBootstrap(params: {
     setIsClosing(false);
     currentArticleHashRef.current = selectedArticle.hash;
     setIsSaved(getInitialSavedState(selectedArticle));
-    setArticleDisplayMode('basic');
-    setReaderLoading(false);
+    resetReaderForOpen();
     setArticleToShow(selectedArticle);
 
     // Ensure we have the full content if it's missing from the list item
@@ -412,18 +410,6 @@ function useEmbeddedArticleOpenBootstrap(params: {
     
     void bootstrapArticle();
 
-    clearCurrentReaderContent();
-    setReaderContent(null);
-    setReaderError(null);
-    setReaderLoading(false);
-    setArticleResourceType(null);
-    modeRequestVersionRef.current += 1;
-    cancelArticleBodyProcessing();
-    articleContentProcessingService.clearCache();
-    setProcessedArticleBodyHtml(null);
-    setProcessedArticleBodyKey(null);
-    setArticleBodyProcessing(false);
-
     if (window.kijiAPI) {
       void window.kijiAPI.hideTrafficLights();
     }
@@ -440,16 +426,9 @@ function useEmbeddedArticleOpenBootstrap(params: {
     setIsSaved,
     getInitialSavedState,
     setArticleToShow,
-    setReaderContent,
-    setReaderError,
-    setReaderLoading,
-    setArticleResourceType,
-    modeRequestVersionRef,
-    cancelArticleBodyProcessing,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
-    setArticleBodyProcessing,
+    resetReaderForOpen,
     setArticleDisplayMode,
+    setReaderLoading,
     setIsTemporaryArticle,
     setClipboardError,
     markArticleAsReadOnOpen,
@@ -467,10 +446,8 @@ function useEmbeddedArticleCloseFlow(params: {
   setArticleBodyProcessing: React.Dispatch<React.SetStateAction<boolean>>;
   setIsClosing: React.Dispatch<React.SetStateAction<boolean>>;
   flushPendingArticleListUpdate: () => void;
-  setArticleToShow: React.Dispatch<React.SetStateAction<Article | null>>;
-  setProcessedArticleBodyHtml: React.Dispatch<React.SetStateAction<string | null>>;
-  setProcessedArticleBodyKey: React.Dispatch<React.SetStateAction<string | null>>;
-  setArticleResourceType: React.Dispatch<React.SetStateAction<'html' | 'pdf' | 'unsupported' | null>>;
+  cancelReaderRequest: () => void;
+  releaseClosedArticle: () => void;
   completeArticleClose: () => void;
 }): void {
   const {
@@ -484,10 +461,8 @@ function useEmbeddedArticleCloseFlow(params: {
     setArticleBodyProcessing,
     setIsClosing,
     flushPendingArticleListUpdate,
-    setArticleToShow,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
-    setArticleResourceType,
+    cancelReaderRequest,
+    releaseClosedArticle,
     completeArticleClose,
   } = params;
 
@@ -500,24 +475,23 @@ function useEmbeddedArticleCloseFlow(params: {
     // Shared callers such as Cmd+E and the article back button both funnel
     // through this close request path so the exit animation and teardown logic
     // cannot drift apart.
-    if (!articleToShow || isClosing) {
+    if (isClosing) return;
+
+    cancelReaderRequest();
+    cancelArticleBodyProcessing();
+    if (!articleToShow) {
+      releaseClosedArticle();
       completeArticleClose();
       return;
     }
-
-    cancelArticleBodyProcessing();
     setArticleBodyProcessing(false);
     setIsClosing(true);
 
     timeoutRef.current = window.setTimeout(() => {
+      timeoutRef.current = null;
       flushPendingArticleListUpdate();
       setIsClosing(false);
-      setArticleToShow(null);
-      setArticleResourceType(null);
-      articleContentProcessingService.clearCache();
-      setProcessedArticleBodyHtml(null);
-      setProcessedArticleBodyKey(null);
-      setArticleBodyProcessing(false);
+      releaseClosedArticle();
       if (window.kijiAPI) {
         void window.kijiAPI.showTrafficLights();
       }
@@ -534,9 +508,8 @@ function useEmbeddedArticleCloseFlow(params: {
     setArticleBodyProcessing,
     setIsClosing,
     flushPendingArticleListUpdate,
-    setArticleToShow,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
+    cancelReaderRequest,
+    releaseClosedArticle,
     completeArticleClose,
   ]);
 }
@@ -821,51 +794,47 @@ function useArticleBodyPreprocessing(params: {
   articleBodyBaseUrl: string | undefined;
   articleResourceType: 'html' | 'pdf' | 'unsupported' | null;
   articleViewOverlayPhase: string;
-  articleToShow: Article | null;
+  articleHash: string | undefined;
   cancelArticleBodyProcessing: () => void;
   clipboardError: string | null;
   clipboardLoading: boolean;
   isClosing: boolean;
   isContentTooLargeForStandalone: boolean;
   standalone: boolean;
-  processedArticleBodyHtml: string | null;
-  processedArticleBodyKey: string | null;
+  processedBodyReady: boolean;
   rawArticleBodyHtml: string;
   readerError: ReaderModeFailure | null;
   readerLoading: boolean;
   currentBodyTaskIdRef: React.MutableRefObject<number>;
   currentBodyTaskCancelRef: React.MutableRefObject<null | (() => Promise<void>)>;
   setArticleBodyProcessing: React.Dispatch<React.SetStateAction<boolean>>;
-  setProcessedArticleBodyHtml: React.Dispatch<React.SetStateAction<string | null>>;
-  setProcessedArticleBodyKey: React.Dispatch<React.SetStateAction<string | null>>;
+  setProcessedArticleBody: React.Dispatch<React.SetStateAction<ProcessedArticleBody | null>>;
 }): void {
   const {
     activeArticleBodyKey,
     articleBodyBaseUrl,
     articleResourceType,
     articleViewOverlayPhase,
-    articleToShow,
+    articleHash,
     cancelArticleBodyProcessing,
     clipboardError,
     clipboardLoading,
     isClosing,
     isContentTooLargeForStandalone,
     standalone,
-    processedArticleBodyHtml,
-    processedArticleBodyKey,
+    processedBodyReady,
     rawArticleBodyHtml,
     readerError,
     readerLoading,
     currentBodyTaskIdRef,
     currentBodyTaskCancelRef,
     setArticleBodyProcessing,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
+    setProcessedArticleBody,
   } = params;
 
   useDependencyEffect(() => {
     const canStartBodyPreprocessing = standalone || articleViewOverlayPhase === 'open';
-    const shouldPreprocessBody = !!articleToShow
+    const shouldPreprocessBody = !!articleHash
       && !isClosing
       && canStartBodyPreprocessing
       && !clipboardLoading
@@ -882,23 +851,14 @@ function useArticleBodyPreprocessing(params: {
       return;
     }
 
-    if (!rawArticleBodyHtml.trim()) {
-      cancelArticleBodyProcessing();
-      setProcessedArticleBodyHtml(rawArticleBodyHtml);
-      setProcessedArticleBodyKey(activeArticleBodyKey);
-      setArticleBodyProcessing(false);
-      return;
-    }
-
-    if (processedArticleBodyKey === activeArticleBodyKey && processedArticleBodyHtml !== null) {
+    if (processedBodyReady || !rawArticleBodyHtml.trim()) {
       setArticleBodyProcessing(false);
       return;
     }
 
     cancelArticleBodyProcessing();
     setArticleBodyProcessing(true);
-    setProcessedArticleBodyHtml(null);
-    setProcessedArticleBodyKey(null);
+    setProcessedArticleBody(null);
 
     const taskId = currentBodyTaskIdRef.current + 1;
     currentBodyTaskIdRef.current = taskId;
@@ -922,8 +882,7 @@ function useArticleBodyPreprocessing(params: {
             return;
           }
 
-          setProcessedArticleBodyHtml(result.html);
-          setProcessedArticleBodyKey(activeArticleBodyKey);
+          setProcessedArticleBody({ key: activeArticleBodyKey, rawHtml: rawArticleBodyHtml, html: result.html });
           setArticleBodyProcessing(false);
           currentBodyTaskCancelRef.current = null;
         })
@@ -938,8 +897,6 @@ function useArticleBodyPreprocessing(params: {
           }
 
           console.error('Error preprocessing article body:', error);
-          setProcessedArticleBodyHtml(rawArticleBodyHtml);
-          setProcessedArticleBodyKey(activeArticleBodyKey);
           setArticleBodyProcessing(false);
           currentBodyTaskCancelRef.current = null;
         });
@@ -949,8 +906,6 @@ function useArticleBodyPreprocessing(params: {
       }
 
       console.error('Error starting article preprocessing task:', error);
-      setProcessedArticleBodyHtml(rawArticleBodyHtml);
-      setProcessedArticleBodyKey(activeArticleBodyKey);
       setArticleBodyProcessing(false);
     });
 
@@ -965,23 +920,21 @@ function useArticleBodyPreprocessing(params: {
     articleBodyBaseUrl,
     articleResourceType,
     articleViewOverlayPhase,
-    articleToShow,
+    articleHash,
     cancelArticleBodyProcessing,
     clipboardError,
     clipboardLoading,
     isClosing,
     isContentTooLargeForStandalone,
     standalone,
-    processedArticleBodyHtml,
-    processedArticleBodyKey,
+    processedBodyReady,
     rawArticleBodyHtml,
     readerError,
     readerLoading,
     currentBodyTaskIdRef,
     currentBodyTaskCancelRef,
     setArticleBodyProcessing,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
+    setProcessedArticleBody,
   ]);
 }
 
@@ -1013,9 +966,12 @@ function useArticleAutofocus(params: {
     const isVisible = standalone ? hasVisibleContent : hasVisibleContent && deckOpen;
     if (!isVisible) return;
 
-    requestAnimationFrame(() => {
-      scrollContainerRef.current?.focus({ preventScroll: true });
+    const frame = requestAnimationFrame(() => {
+      if (!document.querySelector('.modal-backdrop, [data-component="command-palette"]')) {
+        scrollContainerRef.current?.focus({ preventScroll: true });
+      }
     });
+    return () => cancelAnimationFrame(frame);
   }, [articleHash, clipboardLoading, deckOpen, standalone, isClosing, articleToShow, scrollContainerRef]);
 }
 
@@ -1072,21 +1028,19 @@ function useArticleViewCleanup(
   });
 }
 
-export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, standalone = false, deckOpen = false }) => {
+export const ArticleView = React.memo(function ArticleView({ article: propArticle, standalone = false, deckOpen = false }: ArticleViewProps) {
   const nav = standalone ? null : useFeedNavigation();
-  const articlesState = standalone ? null : useFeedCollectionArticles();
   const collectionActions = standalone ? null : useFeedCollectionActions();
   const overlay = standalone ? null : useFeedOverlay();
 
   const selectedSmartView = nav?.selectedSmartView ?? null;
-  const articles = articlesState?.articles ?? [];
-  const updateArticleInList = collectionActions?.updateArticleInList ?? (() => {});
+  const updateArticleInList = collectionActions?.updateArticleInList ?? noop;
   
   const activeArticleHash = overlay?.activeArticleHash ?? null;
   const articleOpenTrigger = overlay?.articleOpenTrigger ?? 0;
   const articleCloseRequest = overlay?.articleCloseRequest ?? 0;
-  const requestCloseArticle = overlay?.requestCloseArticle ?? (() => {});
-  const completeArticleClose = overlay?.completeArticleClose ?? (() => {});
+  const requestCloseArticle = overlay?.requestCloseArticle ?? noop;
+  const completeArticleClose = overlay?.completeArticleClose ?? noop;
   const articleViewOverlayPhase = overlay?.articleViewOverlayPhase ?? 'closed';
 
   const [isClosing, setIsClosing] = useState(false);
@@ -1108,11 +1062,10 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
   const [hasScrollOffset, setHasScrollOffset] = useState(false);
   const [lightboxDetail, setLightboxDetail] = useState<ArticleImageOpenDetail | null>(null);
   const readingProgressRef = useRef<HTMLDivElement>(null);
-  const [processedArticleBodyHtml, setProcessedArticleBodyHtml] = useState<string | null>(null);
-  const [processedArticleBodyKey, setProcessedArticleBodyKey] = useState<string | null>(null);
+  const [processedArticleBody, setProcessedArticleBody] = useState<ProcessedArticleBody | null>(null);
   const [articleBodyProcessing, setArticleBodyProcessing] = useState(false);
   const timeoutRef = useRef<number | null>(null);
-  const lastCloseRequestRef = useRef(0);
+  const lastCloseRequestRef = useRef(overlay?.isArticleClosing ? 0 : articleCloseRequest);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const shareButtonRef = useRef<HTMLButtonElement>(null);
   const lastOpenTriggerRef = useRef(0);
@@ -1125,11 +1078,15 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
   const pendingArticleListUpdateRef = useRef<{ hash: string; updates: ArticleListUpdatePayload; article: Article | null } | null>(null);
   const readerContentHashRef = useRef<string | null>(null);
   const readerFetchKeyRef = useRef<string | null>(null);
+  const readerRequestRef = useRef<AbortController | null>(null);
 
-  // In standalone mode, use prop article; otherwise use selected article from context
-  const selectedArticle = standalone
-    ? propArticle
-    : articles.find((article: Article) => article.hash === activeArticleHash);
+  // The active row stays highlighted after close. Subscribe only while the deck
+  // needs its article, including the first render before the opening phase is set.
+  const shouldLookUpArticle = !standalone && (
+    articleViewOverlayPhase !== 'closed' || articleOpenTrigger > lastOpenTriggerRef.current
+  );
+  const selectedListArticle = useFeedArticleInList(shouldLookUpArticle ? activeArticleHash : null);
+  const selectedArticle = standalone ? propArticle : selectedListArticle;
 
   const isFeedLinkedArticle = !!articleToShow && (
     articleToShow.isFeedLinked ?? (articleToShow.feedId !== 'clipboard' && articleToShow.feedId !== 'saved')
@@ -1142,7 +1099,8 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
   );
   const articleBodyBaseUrl = articleToShow?.link || articleToShow?.feedUrl;
   const useSavedArticleSnapshot = shouldUseSavedArticleSnapshot(articleToShow, selectedSmartView);
-  const rawArticleBodyHtml = isReaderModeActive && !useSavedArticleSnapshot && !readerError
+  const showingReaderBody = isReaderModeActive || (articleDisplayMode === 'reader' && articleViewOverlayPhase === 'closing');
+  const rawArticleBodyHtml = showingReaderBody && !useSavedArticleSnapshot && !readerError
     ? (readerContent?.content || '')
     : (articleToShow?.content || '');
   useCurrentArticleForAssistants({
@@ -1157,12 +1115,20 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
   });
   const readingMinutes = useMemo(() => estimateReadingMinutes(rawArticleBodyHtml), [rawArticleBodyHtml]);
   const publishedDateLabel = formatArticleDate(articleToShow?.publishedDate);
-  // Phase 1: sanitize immediately for first render so users never see raw
-  // feed-provided inline styles before async preprocessing finishes.
-  const firstPaintSanitizedArticleBodyHtml = sanitizeArticleHtmlStyles(rawArticleBodyHtml);
   const activeArticleBodyKey = articleToShow
     ? `${articleToShow.hash}:${articleDisplayMode}:${articleBodyBaseUrl || ''}`
     : null;
+  const processedHtml = processedArticleBody?.key === activeArticleBodyKey
+    && processedArticleBody.rawHtml === rawArticleBodyHtml
+    ? processedArticleBody.html
+    : null;
+  const isContentTooLargeForStandalone = standalone
+    && !clipboardLoading
+    && (articleToShow?.content?.length ?? 0) > STANDALONE_CONTENT_GUARD_THRESHOLD;
+  const articleBodyHtml = useMemo(() => {
+    if (articleResourceType === 'pdf' || articleResourceType === 'unsupported' || isContentTooLargeForStandalone) return '';
+    return processedHtml ?? (rawArticleBodyHtml.trim() ? sanitizeArticleHtmlStyles(rawArticleBodyHtml) : rawArticleBodyHtml);
+  }, [rawArticleBodyHtml, processedHtml, articleResourceType, isContentTooLargeForStandalone]);
   const audioEnclosure = selectPrimaryAudioEnclosure(articleToShow);
   const shouldRenderPodcastAudio = !!articleToShow
     && !!audioEnclosure
@@ -1180,10 +1146,36 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     }
   }, []);
 
-  const clearCurrentReaderContent = useCallback(() => {
-    readerContentHashRef.current = null;
+  const cancelReaderRequest = useCallback(() => {
+    modeRequestVersionRef.current += 1;
+    readerRequestRef.current?.abort();
+    readerRequestRef.current = null;
     readerFetchKeyRef.current = null;
   }, []);
+
+  const clearArticleBody = useCallback(() => {
+    readerContentHashRef.current = null;
+    setReaderContent(null);
+    setReaderError(null);
+    setReaderLoading(false);
+    setArticleResourceType(null);
+    setProcessedArticleBody(null);
+    setArticleBodyProcessing(false);
+    articleContentProcessingService.clearCache();
+  }, []);
+
+  const resetReaderForOpen = useCallback(() => {
+    cancelReaderRequest();
+    cancelArticleBodyProcessing();
+    clearArticleBody();
+    setArticleDisplayMode('basic');
+  }, [cancelReaderRequest, cancelArticleBodyProcessing, clearArticleBody]);
+
+  const releaseClosedArticle = useCallback(() => {
+    currentArticleHashRef.current = null;
+    setArticleToShow(null);
+    clearArticleBody();
+  }, [clearArticleBody]);
 
   // Keep the active row visually stable while the article deck is open.
   // Read, save, and last-read changes are merged here and applied once the
@@ -1649,8 +1641,13 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
       return;
     }
 
-    const result = await readerModeService.fetchAndParse(url);
+    readerRequestRef.current?.abort();
+    const request = new AbortController();
+    readerRequestRef.current = request;
+    const result = await readerModeService.fetchAndParse(url, { signal: request.signal });
+    if (readerRequestRef.current === request) readerRequestRef.current = null;
 
+    if (request.signal.aborted) return;
     if (requestVersion !== modeRequestVersionRef.current || currentArticleHashRef.current !== hash) {
       if (readerFetchKeyRef.current === fetchKey) {
         readerFetchKeyRef.current = null;
@@ -1748,6 +1745,9 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     if (!window.kijiAPI) return;
 
     // Clear old article metadata immediately
+    resetReaderForOpen();
+    const request = new AbortController();
+    readerRequestRef.current = request;
     setArticleToShow(null);
     setClipboardLoading(true);
     setClipboardError(null);
@@ -1758,6 +1758,7 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     try {
       // Read clipboard
       const clipboardText = await window.kijiAPI.readClipboard();
+      if (request.signal.aborted) return;
 
       // Validate and extract URL
       const url = extractUrlFromText(clipboardText);
@@ -1776,7 +1777,8 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
         // Keep original URL if parsing fails
       }
 
-      const readerResult = await readerModeService.fetchAndParse(url);
+      const readerResult = await readerModeService.fetchAndParse(url, { signal: request.signal });
+      if (request.signal.aborted) return;
 
       // Check for non-HTML resource types from reader result
       if (readerResult.resourceType && readerResult.resourceType !== 'html') {
@@ -1805,6 +1807,7 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
       }
 
       const postlightResult = await postlightParserService.parseUrl(url);
+      if (request.signal.aborted) return;
 
       if (!postlightResult.success || !postlightResult.content) {
         setClipboardError(postlightResult.error || 'Could not extract article content');
@@ -1844,6 +1847,7 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
         ...postlightResult.content,
         content: selectedHtmlContent || postlightResult.content.content,
       }, favicon);
+      if (request.signal.aborted) return;
 
       // Update state
       setArticleToShow(tempArticle);
@@ -1869,21 +1873,24 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
       setLoadingSource('');
       setLoadingDate('');
     } catch (error) {
+      if (request.signal.aborted) return;
       console.error('Error loading article from clipboard:', error);
       setClipboardError(error instanceof Error ? error.message : 'Failed to load article');
       setClipboardLoading(false);
       setLoadingTitle('');
       setLoadingSource('');
       setLoadingDate('');
+    } finally {
+      if (readerRequestRef.current === request) readerRequestRef.current = null;
     }
-  }, [syncSavedState]);
+  }, [resetReaderForOpen, syncSavedState]);
 
   const handleReaderModeToggle = useCallback(async (nextStateIndex: number) => {
     if (!articleToShow || !isFeedLinkedArticle) return;
 
     const newMode: ArticleDisplayMode = nextStateIndex === 1 ? 'reader' : 'basic';
-    const requestVersion = modeRequestVersionRef.current + 1;
-    modeRequestVersionRef.current = requestVersion;
+    cancelReaderRequest();
+    const requestVersion = modeRequestVersionRef.current;
     setArticleDisplayMode(newMode);
     setReaderError(null);
 
@@ -1915,7 +1922,7 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
         return current;
       });
     }
-  }, [articleToShow, isTemporaryArticle, isFeedLinkedArticle, ensureReaderContentForArticle]);
+  }, [articleToShow, isTemporaryArticle, isFeedLinkedArticle, ensureReaderContentForArticle, cancelReaderRequest]);
 
   const { onPdfFirstPageRendered } = useE2eArticleViewProbes({
     standalone,
@@ -1967,7 +1974,7 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     standalone,
     propArticle,
     isTemporaryArticle,
-    modeRequestVersionRef,
+    resetReaderForOpen,
     currentArticleHashRef,
     standaloneSyncedHashRef,
     setIsSaved,
@@ -1991,17 +1998,9 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     setIsSaved,
     getInitialSavedState,
     setArticleToShow,
-    clearCurrentReaderContent,
-    setReaderContent,
-    setReaderError,
-    setReaderLoading,
-    setArticleResourceType,
-    modeRequestVersionRef,
-    cancelArticleBodyProcessing,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
-    setArticleBodyProcessing,
+    resetReaderForOpen,
     setArticleDisplayMode,
+    setReaderLoading,
     setIsTemporaryArticle,
     setClipboardError,
     markArticleAsReadOnOpen,
@@ -2020,10 +2019,8 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     setArticleBodyProcessing,
     setIsClosing,
     flushPendingArticleListUpdate,
-    setArticleToShow,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
-    setArticleResourceType,
+    cancelReaderRequest,
+    releaseClosedArticle,
     completeArticleClose,
   });
 
@@ -2063,10 +2060,6 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
   const shouldRenderContainer = standalone
     ? !!articleToShow || clipboardLoading
     : !!articleToShow || clipboardLoading || deckOpen || isClosing;
-  const isContentTooLargeForStandalone = standalone
-    && !clipboardLoading
-    && (articleToShow?.content?.length ?? 0) > STANDALONE_CONTENT_GUARD_THRESHOLD;
-
   useArticleScrollState({
     articleHash: articleToShow?.hash,
     clipboardLoading,
@@ -2080,23 +2073,21 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     articleBodyBaseUrl,
     articleResourceType,
     articleViewOverlayPhase,
-    articleToShow,
+    articleHash: articleToShow?.hash,
     cancelArticleBodyProcessing,
     clipboardError,
     clipboardLoading,
     isClosing,
     isContentTooLargeForStandalone,
     standalone,
-    processedArticleBodyHtml,
-    processedArticleBodyKey,
+    processedBodyReady: processedHtml !== null,
     rawArticleBodyHtml,
     readerError,
     readerLoading,
     currentBodyTaskIdRef,
     currentBodyTaskCancelRef,
     setArticleBodyProcessing,
-    setProcessedArticleBodyHtml,
-    setProcessedArticleBodyKey,
+    setProcessedArticleBody,
   });
   useArticleAutofocus({
     articleHash: articleToShow?.hash,
@@ -2112,6 +2103,10 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
     scrollContainerRef,
   });
   useArticleViewCleanup(cancelArticleBodyProcessing, timeoutRef);
+  useUnmountEffect(() => {
+    standaloneSyncedHashRef.current = null;
+    cancelReaderRequest();
+  });
   const { handleArticleViewProfilerRender } = useArticleViewPerformanceMetrics({
     standalone,
     articleOpenTrigger,
@@ -2188,7 +2183,7 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
           <ArticlePdfViewer
             key={`${articleToShow.hash}:${articleToShow.link}`}
             url={articleToShow.link}
-            suspendProcessing={isClosing}
+            suspendProcessing={isClosing || articleViewOverlayPhase === 'closing'}
             onOpenInBrowser={handleOpenInBrowser}
             onLoadStart={() => setPdfViewerLoading(true)}
             onFirstPageRendered={() => {
@@ -2233,12 +2228,9 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
       );
     }
 
-    if (isReaderModeActive) {
+    if (showingReaderBody) {
       if (readerError) {
-        // Body preprocessing is off while reader mode has failed, so the feed's copy renders from the first-paint HTML.
-        const feedCopyHtml = firstPaintSanitizedArticleBodyHtml.trim()
-          ? firstPaintSanitizedArticleBodyHtml
-          : (articleToShow.description || '');
+        const feedCopyHtml = articleBodyHtml.trim() ? articleBodyHtml : (articleToShow.description || '');
         const hasFeedCopy = !!feedCopyHtml.trim();
         return (
           <motion.div
@@ -2285,14 +2277,6 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
         );
       }
 
-      const readerHtmlToRender = (
-        articleBodyProcessing
-        || processedArticleBodyKey !== activeArticleBodyKey
-        || processedArticleBodyHtml === null
-      )
-        ? firstPaintSanitizedArticleBodyHtml
-        : processedArticleBodyHtml;
-
       return (
         <motion.div
           key="reader"
@@ -2302,7 +2286,7 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
         >
           {podcastAudio}
           <ArticleContent
-            htmlContent={readerHtmlToRender}
+            htmlContent={articleBodyHtml}
             baseUrl={articleToShow?.link || articleToShow?.feedUrl}
             onLinkClick={handleArticleLinkClick}
             onArticleContextMenu={handleArticleContextMenu}
@@ -2315,13 +2299,9 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
       );
     }
 
-    const originalHtmlToRender = (
-      articleBodyProcessing
-      || processedArticleBodyKey !== activeArticleBodyKey
-      || processedArticleBodyHtml === null
-    )
-      ? (firstPaintSanitizedArticleBodyHtml.trim() ? firstPaintSanitizedArticleBodyHtml : (articleToShow.description || ''))
-      : processedArticleBodyHtml;
+    const originalHtmlToRender = processedHtml !== null || articleBodyHtml.trim()
+      ? articleBodyHtml
+      : (articleToShow.description || '');
 
     return (
       <motion.div
@@ -2562,4 +2542,4 @@ export const ArticleView: React.FC<ArticleViewProps> = ({ article: propArticle, 
       </motion.div>
     </InteractionProfiler>
   );
-};
+});

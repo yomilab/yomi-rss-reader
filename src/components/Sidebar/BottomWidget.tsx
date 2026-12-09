@@ -1,9 +1,11 @@
 import React from 'react';
-import SettingsIcon from '@mui/icons-material/Settings';
-import RssFeedIcon from '@mui/icons-material/RssFeed';
-import BrightnessAutoIcon from '@mui/icons-material/BrightnessAuto';
-import LightModeIcon from '@mui/icons-material/LightMode';
-import DarkModeIcon from '@mui/icons-material/DarkMode';
+import {
+  Settings as SettingsIcon,
+  RssFeed as RssFeedIcon,
+  BrightnessAuto as BrightnessAutoIcon,
+  LightMode as LightModeIcon,
+  DarkMode as DarkModeIcon,
+} from '@/components/common/Icons';
 import { TOOLTIPS } from '@/config/tooltips';
 import { useTheme } from '@/contexts/ThemeContext';
 import type { Theme } from '@/services/settings';

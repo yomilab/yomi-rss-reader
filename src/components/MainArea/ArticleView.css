@@ -11,8 +11,6 @@
   flex-direction: column;
   overflow: hidden;
   background-color: var(--theme-article-view-bg);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
   border-radius: var(--app-window-radius, 14px);
   z-index: 1000;
   -webkit-app-region: no-drag;
@@ -59,8 +57,6 @@ html[data-os="other"] .article-view.article-view-embedded {
 /* Article View Window - for independent windows with transparent background */
 .article-view-window {
   background-color: var(--theme-bg-primary);
-  backdrop-filter: blur(40px);
-  -webkit-backdrop-filter: blur(40px);
 }
 
 .article-view-window .article-view-actions {
@@ -85,7 +81,6 @@ html[data-os="other"] .article-view.article-view-embedded {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  will-change: transform, opacity;
 }
 
 .article-view-header-bar-scrolled {
@@ -223,8 +218,6 @@ html[data-os="other"] .article-view.article-view-embedded {
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb-color) var(--scrollbar-track-color);
-  will-change: transform;
-  transform: translateZ(0);
 }
 
 .article-view-scroll::-webkit-scrollbar {
@@ -269,7 +262,6 @@ html[data-os="other"] .article-view.article-view-embedded {
   --article-media-edge-gap: 12px;
   margin: 0 auto;
   box-sizing: border-box;
-  will-change: transform, opacity;
   transform-origin: top center;
 }
 
@@ -481,46 +473,12 @@ html[data-os="other"] .article-view.article-view-embedded {
   flex-direction: column;
 }
 
-.skeleton-placeholder {
-  background: var(--theme-hover-overlay);
-  border-radius: 4px;
-  position: relative;
-  overflow: hidden;
-  opacity: 0.6;
+.article-skeleton-body {
+  --skeleton-shimmer-color: rgba(255, 255, 255, 0.12);
 }
 
-.skeleton-placeholder::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  transform: translateX(-100%);
-  background-image: linear-gradient(
-    90deg,
-    rgba(255, 255, 255, 0) 0,
-    rgba(255, 255, 255, 0.1) 20%,
-    rgba(255, 255, 255, 0.2) 60%,
-    rgba(255, 255, 255, 0)
-  );
-  animation: shimmer 2s infinite;
-}
-
-[data-theme="dark"] .skeleton-placeholder::after {
-  background-image: linear-gradient(
-    90deg,
-    rgba(255, 255, 255, 0) 0,
-    rgba(255, 255, 255, 0.08) 20%,
-    rgba(255, 255, 255, 0.16) 60%,
-    rgba(255, 255, 255, 0)
-  );
-}
-
-@keyframes shimmer {
-  100% {
-    transform: translateX(100%);
-  }
+[data-theme="dark"] .article-skeleton-body {
+  --skeleton-shimmer-color: rgba(255, 255, 255, 0.096);
 }
 
 .skeleton-line {

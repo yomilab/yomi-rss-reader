@@ -3,6 +3,7 @@ import { act, renderHook } from '@testing-library/react';
 import type { RefObject } from 'react';
 import { useArticleListLayoutResize } from '@/components/MainArea/hooks/useArticleListLayoutResize';
 import { LAYOUT_COLUMN_RESIZING_CLASS, endLayoutColumnResize } from '@/services/ui/layoutColumnResize';
+import { settingsManager } from '@/services/settings';
 
 vi.mock('@/services/settings', () => ({
   settingsManager: {
@@ -26,6 +27,8 @@ describe('useArticleListLayoutResize', () => {
 
   afterEach(() => {
     endLayoutColumnResize();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('locks text selection when the 3-column list border is dragged', () => {
@@ -77,5 +80,36 @@ describe('useArticleListLayoutResize', () => {
 
     expect(result.current.isDragging).toBe(false);
     expect(document.body.classList.contains(LAYOUT_COLUMN_RESIZING_CLASS)).toBe(false);
+  });
+
+  it('updates once per frame and persists the latest width once even before the next frame', () => {
+    const element = articleListRef.current;
+    const bounds = vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(new DOMRect(40, 0, 350, 600));
+    const frames: FrameRequestCallback[] = [];
+    const cancelFrame = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+    vi.stubGlobal('cancelAnimationFrame', cancelFrame);
+    vi.mocked(settingsManager.setArticleListWidth).mockClear();
+    const { result, unmount } = renderHook(() => useArticleListLayoutResize({ articleListRef, layout: '3-column' }));
+
+    act(() => {
+      result.current.handleBorderMouseDown(createMouseEvent());
+      document.dispatchEvent(new MouseEvent('mousemove', { clientX: 420 }));
+      document.dispatchEvent(new MouseEvent('mousemove', { clientX: 440 }));
+    });
+    expect(bounds).toHaveBeenCalledTimes(1);
+    expect(frames).toHaveLength(1);
+    expect(result.current.widthStyle?.width).toBe('350px');
+    act(() => frames[0](0));
+    expect(result.current.widthStyle?.width).toBe('400px');
+
+    act(() => {
+      document.dispatchEvent(new MouseEvent('mousemove', { clientX: 490 }));
+      document.dispatchEvent(new MouseEvent('mouseup'));
+    });
+    expect(cancelFrame).toHaveBeenCalledExactlyOnceWith(2);
+    expect(result.current.widthStyle?.width).toBe('450px');
+    expect(settingsManager.setArticleListWidth).toHaveBeenCalledExactlyOnceWith(450);
+    unmount();
   });
 });

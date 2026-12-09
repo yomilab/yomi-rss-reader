@@ -20,8 +20,9 @@ export const articleListHasMore = ({
 export const resolveDeferredPageTotal = (
   storedLength: number,
   queryLimit: number,
+  hasMore = storedLength >= queryLimit,
 ): { total: number; totalKnown: boolean; pageWasFull: boolean } => {
-  if (storedLength < queryLimit) {
+  if (!hasMore) {
     return {
       total: storedLength,
       totalKnown: true,

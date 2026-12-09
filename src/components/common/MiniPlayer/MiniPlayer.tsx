@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 
 import './MiniPlayer.css';
 import { useAudioPlayback } from '@/hooks/useAudioPlayback';
+import { useFeedArticleAvailable } from '@/contexts/FeedContext';
 import { useDependencyEffect, useUnmountEffect } from '@/hooks/useLifecycleEffects';
 import {
   audioPlaybackService,
@@ -129,7 +130,8 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
   const isPlaying = playback.status === 'playing' || playback.status === 'loading';
   const progress = playback.duration > 0 ? Math.min(100, (playback.position / playback.duration) * 100) : 0;
   const articleHash = current?.articleHash;
-  const titleOpensArticle = !!articleHash && !!onOpenArticle && (canOpenArticle?.(articleHash) ?? true);
+  const inArticleList = useFeedArticleAvailable(onOpenArticle && !canOpenArticle ? articleHash : undefined);
+  const titleOpensArticle = !!articleHash && !!onOpenArticle && (canOpenArticle?.(articleHash) ?? inArticleList ?? true);
 
   return (
     <AnimatePresence>

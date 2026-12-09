@@ -147,10 +147,23 @@ export interface FeedTagRequest {
 export interface ArticleFeedMetadata {
   feedUrl: UrlString | null;
   feedTitle: string | null;
-  feedFavicon: DataUrlString | null;
+  feedFavicon?: DataUrlString | null;
   feedFaviconHasTransparency: boolean | null;
   feedFaviconBgLight: string | null;
   feedFaviconBgDark: string | null;
+  feedImage: UrlString | null;
+}
+
+export interface ListFeedMetadata {
+  title: string;
+  url: UrlString;
+  emoji: string | null;
+  favicon?: DataUrlString | null;
+  faviconStored: boolean;
+  faviconColor: string | null;
+  faviconHasTransparency: boolean | null;
+  faviconBgLight: string | null;
+  faviconBgDark: string | null;
   feedImage: UrlString | null;
 }
 
@@ -230,6 +243,8 @@ export interface ArticleQueryRequest {
   cursorDate?: ISODateString;
   cursorHash?: string;
   includeTotal?: boolean;
+  countOnly?: boolean;
+  omitFeedFavicons?: boolean;
   today?: boolean;
 }
 
@@ -238,6 +253,10 @@ export interface ArticleQueryResponse {
   total: number;
   hasMore: boolean;
   cancelled: boolean;
+  nextCursorDate?: ISODateString | null;
+  nextCursorHash?: string | null;
+  sortDates?: (ISODateString | null)[];
+  feedMetaById?: Record<string, ListFeedMetadata>;
   /** Search only: article hash -> article-text excerpt for rows that matched only in the text. */
   searchSnippets?: Record<string, string>;
 }
@@ -296,15 +315,22 @@ export interface SavedArticleSyncQueueRequest {
 export interface SavedArticleQueryRequest {
   limit?: number;
   offset?: number;
+  cursorDate?: ISODateString;
+  cursorId?: string;
   searchText?: string;
   searchEpoch?: string;
   includeTotal?: boolean;
+  includeContent?: boolean;
 }
 
 export interface SavedArticleQueryResponse {
   articles: SavedArticleRecord[];
   total: number;
   cancelled: boolean;
+  hasMore?: boolean;
+  nextCursorDate?: ISODateString | null;
+  nextCursorId?: string | null;
+  feedMetaById?: Record<string, ListFeedMetadata>;
   /** Search only: saved article id -> article-text excerpt for rows that matched only in the text. */
   searchSnippets?: Record<string, string>;
 }
@@ -605,6 +631,7 @@ export interface PerformanceSnapshot {
   main: {
     pid: number;
     rssMb: number;
+    physicalFootprintMb?: number;
     heapUsedMb: number;
     heapTotalMb: number;
     externalMb: number;
@@ -713,12 +740,15 @@ export interface SchedulerNativeCyclePreviewRequest {
   execute?: boolean;
   /** Renderer-assigned cycle identity for progress routing and cancellation. */
   cycleId?: string;
+  background?: boolean;
 }
 
 export interface SchedulerNativeCycleFeedResult {
   feedId: string;
   status: string;
   insertedCount?: number;
+  articleCount?: number;
+  unreadCount?: number;
   error?: string;
 }
 
@@ -728,16 +758,20 @@ export interface SchedulerNativeCycleStartPayload {
   cycleId?: string;
 }
 
-export interface SchedulerNativeCycleFeedPayload {
-  feedId: string;
-  insertedCount?: number;
-  error?: string;
+export interface SchedulerNativeCycleFeedPayload extends Omit<SchedulerNativeCycleFeedResult, 'status'> {
+  status?: string;
   cycleId?: string;
   requestId?: string;
 }
 
+export interface SchedulerNativeCycleFeedBatchPayload {
+  cycleId?: string;
+  feeds: SchedulerNativeCycleFeedResult[];
+}
+
 export interface SchedulerNativeCyclePreviewResponse {
-  plan: SchedulerRunPlan;
+  /** Populated for previews. Executions already report the queued count and outcomes. */
+  plan?: SchedulerRunPlan;
   queuedCount: number;
   executedFeedCount: number;
   changedFeeds: number;
@@ -1224,6 +1258,7 @@ export interface DiagnosticsContract {
     response: FilePathString;
   };
   performanceSnapshot: {
+    request: { full?: boolean };
     response: PerformanceSnapshot;
   };
   exportBundle: {

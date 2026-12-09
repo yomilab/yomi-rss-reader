@@ -1,5 +1,4 @@
 import type { FeedItem } from '@/services/feeds/feedsFetcher';
-import { parseFeedWithDiagnostics } from '@/services/feeds/feedsFetcher';
 import {
   logFeedParseAttribution,
   type FeedParseAttribution,
@@ -77,20 +76,7 @@ const ensureWorker = (): Worker | null => {
   return worker;
 };
 
-export async function parseFeedOffMainThread(rawText: string, feedUrl: string): Promise<FeedItem[]> {
-  const activeWorker = ensureWorker();
-  if (!activeWorker) {
-    const startedAt = performance.now();
-    const { items, diagnostics } = parseFeedWithDiagnostics(rawText, feedUrl);
-    logFeedParseAttribution({
-      ...diagnostics,
-      durationMs: Math.round(performance.now() - startedAt),
-      workerQueueDepth: 0,
-      workerPendingCount: 0,
-    });
-    return items;
-  }
-
+function parseWithWorker(activeWorker: Worker, rawText: string, feedUrl: string): Promise<FeedItem[]> {
   const id = nextRequestId + 1;
   nextRequestId = id;
 
@@ -101,10 +87,31 @@ export async function parseFeedOffMainThread(rawText: string, feedUrl: string): 
       startedAt: performance.now(),
       queueDepth: pendingRequests.size,
     });
-    activeWorker.postMessage({
-      id,
-      rawText,
-      feedUrl,
-    } satisfies WorkerParseRequest);
+    try {
+      activeWorker.postMessage({ id, rawText, feedUrl } satisfies WorkerParseRequest);
+    } catch (error) {
+      pendingRequests.delete(id);
+      reject(error);
+    }
   });
+}
+
+export async function parseFeedOffMainThread(rawText: string, feedUrl: string): Promise<FeedItem[]> {
+  try {
+    const activeWorker = ensureWorker();
+    if (activeWorker) return await parseWithWorker(activeWorker, rawText, feedUrl);
+  } catch {
+    // The synchronous parser can use DOMParser even when the worker cannot.
+  }
+
+  const startedAt = performance.now();
+  const { parseFeedWithDiagnostics } = await import('./feedParser');
+  const { items, diagnostics } = parseFeedWithDiagnostics(rawText, feedUrl);
+  logFeedParseAttribution({
+    ...diagnostics,
+    durationMs: Math.round(performance.now() - startedAt),
+    workerQueueDepth: 0,
+    workerPendingCount: 0,
+  });
+  return items;
 }

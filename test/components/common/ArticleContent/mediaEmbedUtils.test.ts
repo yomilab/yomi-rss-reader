@@ -81,8 +81,8 @@ describe('promoteYouTubeMediaAnchors', () => {
 describe('preprocessArticleViewHtml YouTube media anchors', () => {
   const parseHtml = (html: string): Document => new DOMParser().parseFromString(html, 'text/html');
 
-  it('converts chipsandcheese substack youtube iframe markup to lite-youtube', () => {
-    const result = preprocessArticleViewHtml({
+  it('converts chipsandcheese substack youtube iframe markup to lite-youtube', async () => {
+    const result = await preprocessArticleViewHtml({
       html: loadFixture('chipsAndCheeseYouTubeEmbed.html'),
       baseUrl: CHIPS_BASE_URL,
     });
@@ -92,8 +92,8 @@ describe('preprocessArticleViewHtml YouTube media anchors', () => {
     expect(doc.querySelector('lite-youtube')?.getAttribute('videoid')).toBe('_6wmFnY9NZ4');
   });
 
-  it('converts youtube iframe embeds to lite-youtube', () => {
-    const result = preprocessArticleViewHtml({
+  it('converts youtube iframe embeds to lite-youtube', async () => {
+    const result = await preprocessArticleViewHtml({
       html: '<iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ"></iframe>',
     });
     const doc = parseHtml(result.html);
@@ -102,8 +102,8 @@ describe('preprocessArticleViewHtml YouTube media anchors', () => {
     expect(doc.querySelector('iframe')).toBeNull();
   });
 
-  it('unwraps lite-youtube from surrounding youtube watch links', () => {
-    const result = preprocessArticleViewHtml({
+  it('unwraps lite-youtube from surrounding youtube watch links', async () => {
+    const result = await preprocessArticleViewHtml({
       html: `
         <a href="https://www.youtube.com/watch?v=dQw4w9WgXcQ">
           <lite-youtube videoid="dQw4w9WgXcQ" playlabel="Play YouTube video"></lite-youtube>
@@ -116,8 +116,8 @@ describe('preprocessArticleViewHtml YouTube media anchors', () => {
     expect(doc.querySelector('lite-youtube')?.getAttribute('videoid')).toBe('dQw4w9WgXcQ');
   });
 
-  it('promotes youtube thumbnail links to lite-youtube', () => {
-    const result = preprocessArticleViewHtml({
+  it('promotes youtube thumbnail links to lite-youtube', async () => {
+    const result = await preprocessArticleViewHtml({
       html: `
         <a href="https://www.youtube.com/watch?v=dQw4w9WgXcQ">
           <img src="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" alt="Video">
@@ -131,8 +131,8 @@ describe('preprocessArticleViewHtml YouTube media anchors', () => {
     expect(doc.querySelector('img')).toBeNull();
   });
 
-  it('replaces non-youtube iframes with a manual fallback link', () => {
-    const result = preprocessArticleViewHtml({
+  it('replaces non-youtube iframes with a manual fallback link', async () => {
+    const result = await preprocessArticleViewHtml({
       html: '<iframe src="https://datawrapper.dwcdn.net/wxXLO/1/"></iframe><iframe src="https://player.vimeo.com/video/12345"></iframe>',
     });
     const doc = parseHtml(result.html);
@@ -145,8 +145,8 @@ describe('preprocessArticleViewHtml YouTube media anchors', () => {
     ]);
   });
 
-  it('removes srcdoc-only iframes', () => {
-    const result = preprocessArticleViewHtml({
+  it('removes srcdoc-only iframes', async () => {
+    const result = await preprocessArticleViewHtml({
       html: '<iframe srcdoc="<p>injected</p>"></iframe>',
     });
     const doc = parseHtml(result.html);
@@ -155,15 +155,26 @@ describe('preprocessArticleViewHtml YouTube media anchors', () => {
   });
 });
 
+it('loads the requested Prism grammar and leaves unknown code blocks as text', async () => {
+  const { html } = await preprocessArticleViewHtml({
+    html: '<pre><code class="language-json">{"active": true}</code></pre>'
+      + '<pre><code class="language-unknown">&lt;tag&gt;</code></pre>',
+  });
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  expect(doc.querySelector('.language-json .token.boolean')?.textContent).toBe('true');
+  expect(doc.querySelector('code.language-none')?.textContent).toBe('<tag>');
+  expect(doc.querySelector('code.language-none .token')).toBeNull();
+});
+
 describe('repairNonImageMediaImages', () => {
-  it('drops an audio lead image with its emptied figure', () => {
+  it('drops an audio lead image with its emptied figure', async () => {
     const container = document.createElement('div');
     container.innerHTML = '<figure class="article-lead-image"><img src="https://api.substack.com/feed/podcast/1/ep.mp3" alt=""></figure><p>Body</p>';
     repairNonImageMediaImages(container);
     expect(container.innerHTML).toBe('<p>Body</p>');
   });
 
-  it('turns a video lead image into an inline video player', () => {
+  it('turns a video lead image into an inline video player', async () => {
     const container = document.createElement('div');
     container.innerHTML = '<figure class="article-lead-image"><img src="https://media.wired.com/clips/a/Lead.mp4" alt=""></figure>';
     repairNonImageMediaImages(container);
@@ -173,7 +184,7 @@ describe('repairNonImageMediaImages', () => {
     expect(container.querySelector('img')).toBeNull();
   });
 
-  it('leaves real images alone', () => {
+  it('leaves real images alone', async () => {
     const container = document.createElement('div');
     container.innerHTML = '<p><img src="https://x.com/a.jpg"></p>';
     repairNonImageMediaImages(container);

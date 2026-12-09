@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
@@ -132,7 +132,7 @@ pub async fn feeds_tags_reorder_membership(
 
 pub fn list_tags(connection: &Connection) -> Result<Vec<TagRecord>, String> {
     let mut statement = connection
-        .prepare("SELECT * FROM tags ORDER BY sort_order ASC, name COLLATE NOCASE")
+        .prepare_cached("SELECT * FROM tags ORDER BY sort_order ASC, name COLLATE NOCASE")
         .map_err(|error| format!("Failed to prepare tag list query: {error}"))?;
     let rows = statement
         .query_map([], TagRecord::from_row)
@@ -144,9 +144,25 @@ pub fn list_tags(connection: &Connection) -> Result<Vec<TagRecord>, String> {
 
 pub fn list_tags_with_feed_ids(connection: &Connection) -> Result<Vec<TagRecord>, String> {
     let mut tags = list_tags(connection)?;
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT tag_name, feed_id FROM feed_tags ORDER BY tag_name, sort_order, feed_id",
+        )
+        .map_err(|error| format!("Failed to prepare tag membership list: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("Failed to query tag memberships: {error}"))?;
+    let mut feed_ids_by_tag = HashMap::<String, Vec<String>>::new();
+    for row in rows {
+        let (tag, feed_id) =
+            row.map_err(|error| format!("Failed to read tag membership: {error}"))?;
+        feed_ids_by_tag.entry(tag).or_default().push(feed_id);
+    }
 
     for tag in &mut tags {
-        tag.feed_ids = Some(feed_ids_by_tag(connection, &tag.name)?);
+        tag.feed_ids = Some(feed_ids_by_tag.remove(&tag.name).unwrap_or_default());
     }
 
     Ok(tags)
@@ -463,4 +479,57 @@ fn resync_all_feed_tag_caches(connection: &Connection) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn list_tags_with_feed_ids_uses_two_queries_and_preserves_station_order() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&mut connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO tags (name, created_at, sort_order) VALUES
+                ('Zulu', '01', 1), ('Empty', '01', 0), ('alpha', '01', 1);
+             INSERT INTO feeds (id, title, url, created_at) VALUES
+                ('f-a', 'A', 'a', '01'), ('f-b', 'B', 'b', '01'), ('f-c', 'C', 'c', '01');
+             INSERT INTO feed_tags (tag_name, feed_id, sort_order) VALUES
+                ('alpha', 'f-b', 2), ('alpha', 'f-c', 1), ('alpha', 'f-a', 2),
+                ('Zulu', 'f-a', 0);",
+            )
+            .unwrap();
+        let selects = Arc::new(AtomicUsize::new(0));
+        let query_count = Arc::clone(&selects);
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(context.action, AuthAction::Select) {
+                    query_count.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let result = list_tags_with_feed_ids(&connection).unwrap();
+        assert_eq!(selects.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            result
+                .iter()
+                .map(|tag| tag.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Empty", "alpha", "Zulu"]
+        );
+        assert_eq!(result[0].feed_ids, Some(vec![]));
+        assert_eq!(
+            result[1].feed_ids.as_deref().unwrap(),
+            ["f-c", "f-a", "f-b"]
+        );
+        assert_eq!(result[2].feed_ids.as_deref().unwrap(), ["f-a"]);
+    }
 }

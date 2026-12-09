@@ -1,7 +1,7 @@
-import { Readability } from '@mozilla/readability';
 import DOMPurify from 'dompurify';
 import { logger } from '../logger/logger';
 import { parseStructuredCommandError } from '@/lib/tauriClient/commandError';
+import { raceWithAbort } from '@/utils/raceWithAbort';
 import {
   estimateUtf8Bytes,
   logReaderDomAttribution,
@@ -97,20 +97,30 @@ class ReaderModeService {
   }
 
   // Slow or flaky sites often answer on a second try; a refusal from the site won't change.
-  private async fetchHtmlWithRetry(url: string) {
+  private async fetchHtmlWithRetry(url: string, signal?: AbortSignal) {
     try {
-      return await window.kijiAPI.fetchHtmlSafe(url);
+      return await raceWithAbort(window.kijiAPI.fetchHtmlSafe(url), signal);
     } catch (error) {
-      if (!isRetryableFetchError(error)) {
+      if (signal?.aborted || !isRetryableFetchError(error)) {
         throw error;
       }
       logger.info('ReaderMode', 'Retrying article fetch', { url });
-      await new Promise((resolve) => setTimeout(resolve, FETCH_RETRY_DELAY_MS));
-      return window.kijiAPI.fetchHtmlSafe(url);
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, FETCH_RETRY_DELAY_MS);
+        signal?.addEventListener('abort', finish, { once: true });
+      });
+      if (signal?.aborted) return;
+      return raceWithAbort(window.kijiAPI.fetchHtmlSafe(url), signal);
     }
   }
 
-  async fetchAndParse(url: string): Promise<ReaderModeResult> {
+  async fetchAndParse(url: string, { signal }: { signal?: AbortSignal } = {}): Promise<ReaderModeResult> {
+    if (signal?.aborted) return { success: false };
     try {
       // 1. Check cache first
       const cached = this.getCached(url);
@@ -127,7 +137,8 @@ class ReaderModeService {
         return { success: false, error: 'Error', failure: 'unreachable' };
       }
 
-      const fetchResult = await this.fetchHtmlWithRetry(url);
+      const fetchResult = await this.fetchHtmlWithRetry(url, signal);
+      if (signal?.aborted || !fetchResult) return { success: false };
 
       // Handle non-HTML resource types
       if (fetchResult.resourceType === 'pdf') {
@@ -150,6 +161,9 @@ class ReaderModeService {
           failure: 'unreadable'
         };
       }
+
+      const { Readability } = await raceWithAbort(import('@mozilla/readability'), signal);
+      if (signal?.aborted) return { success: false };
 
       // 3. Parse HTML with DOMParser
       const parser = new DOMParser();
@@ -246,6 +260,7 @@ class ReaderModeService {
       return { success: true, content: readerContent };
 
     } catch (error) {
+      if (signal?.aborted) return { success: false };
       // Log the error for debugging
       const errorMessage = error instanceof Error ? error.message : String(error);
       logger.error('ReaderMode', 'Error fetching/parsing article', { url, error: errorMessage });

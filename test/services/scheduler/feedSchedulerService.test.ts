@@ -614,6 +614,34 @@ describe("feedSchedulerService", () => {
     }
   });
 
+  it("arms the sleep-gap timer only in interval refresh modes", async () => {
+    vi.useFakeTimers();
+    try {
+      await feedScheduler.start();
+      expect(vi.getTimerCount()).toBe(1);
+
+      await feedScheduler.reconfigure("never");
+      expect(vi.getTimerCount()).toBe(0);
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(mockedLogger.warn).not.toHaveBeenCalled();
+
+      await feedScheduler.reconfigure("on-launch");
+      expect(vi.getTimerCount()).toBe(0);
+
+      await feedScheduler.reconfigure("every-15m");
+      expect(vi.getTimerCount()).toBe(1);
+      vi.setSystemTime(Date.now() + 3 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(mockedLogger.warn).toHaveBeenCalledWith(
+        "Scheduler", "Detected system sleep gap via wall-clock jump", expect.any(Object),
+      );
+    } finally {
+      await feedScheduler.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("runs station-first catch-up after resume when a station is active", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
@@ -1144,17 +1172,13 @@ describe("feedSchedulerService", () => {
           ?.cycleId;
         expect(nativeCycleId).toEqual(expect.stringMatching(/^native-\d+$/));
 
-        // A long import-boost cycle commits inserts per feed in Rust while
-        // the renderer still waits on the IPC: per-feed events must publish
-        // mid-cycle so the visible station and counts fill progressively
-        // (production 2026-07-29: 557-feed cycle ran ~3 minutes with the
-        // list stuck on the empty view).
-        const feedEventHandler = eventHandlers.get("scheduler:native-cycle-feed") as
-          | ((event: { payload: { feedId: string; insertedCount?: number; error?: string; cycleId?: string } }) => void)
-          | undefined;
-        expect(feedEventHandler).toBeDefined();
-        feedEventHandler?.({ payload: { feedId: "feed-1", insertedCount: 2, cycleId: nativeCycleId } });
-        feedEventHandler?.({ payload: { feedId: "feed-2", insertedCount: 3, cycleId: nativeCycleId } });
+        const feedResults = [
+          { feedId: "feed-1", status: "changed", insertedCount: 2, articleCount: 5, unreadCount: 2 },
+          { feedId: "feed-2", status: "changed", insertedCount: 3, articleCount: 7, unreadCount: 0 },
+        ];
+        getSchedulerEventHandler("scheduler:native-cycle-feed")?.({
+          payload: { cycleId: nativeCycleId, feeds: feedResults },
+        });
 
         await vi.waitFor(() => {
           expect(events.some((event) => event.type === "feeds-batch-updated")).toBe(true);
@@ -1165,7 +1189,11 @@ describe("feedSchedulerService", () => {
           { feedId: "feed-1", newArticleCount: 2 },
           { feedId: "feed-2", newArticleCount: 3 },
         ]);
-        expect(syncFeedCountsBatch).toHaveBeenCalledWith(["feed-1", "feed-2"]);
+        expect(syncFeedCountsBatch).not.toHaveBeenCalled();
+        expect(publishFeedsCountsUpdated).toHaveBeenCalledWith([
+          { feedId: "feed-1", articleCount: 5, unreadCount: 2 },
+          { feedId: "feed-2", articleCount: 7, unreadCount: 0 },
+        ]);
         expect(events.some((event) => event.type === "cycle-complete")).toBe(false);
 
         releaseCycle({
@@ -1176,23 +1204,16 @@ describe("feedSchedulerService", () => {
           notModifiedFeeds: 0,
           failedFeeds: 0,
           insertedArticles: 5,
-          feedResults: [
-            { feedId: "feed-1", status: "changed", insertedCount: 2 },
-            { feedId: "feed-2", status: "changed", insertedCount: 3 },
-          ],
+          feedResults,
         });
 
         await vi.waitFor(() => {
           expect(events.some((event) => event.type === "cycle-complete")).toBe(true);
         });
 
-        // The cycle-end publish stays as the idempotent final flush.
-        const batchEvents = events.filter((event) => event.type === "feeds-batch-updated");
-        expect(batchEvents).toHaveLength(2);
-        expect(batchEvents[1]?.updates).toEqual([
-          { feedId: "feed-1", newArticleCount: 2 },
-          { feedId: "feed-2", newArticleCount: 3 },
-        ]);
+        expect(events.filter((event) => event.type === "feeds-batch-updated")).toHaveLength(1);
+        expect(publishFeedsCountsUpdated).toHaveBeenCalledTimes(1);
+        expect(syncFeedCountsBatch).not.toHaveBeenCalled();
       } finally {
         unsubscribe();
       }
@@ -1875,12 +1896,6 @@ describe("feedSchedulerService", () => {
     const nativeCycleKey = (index: number): string | undefined => (
       previewNativeCycle.mock.calls[index]?.[0] as { cycleId?: string } | undefined
     )?.cycleId;
-    const emitNativeFeedSettled = (feedId: string, cycleId: string | undefined) => {
-      getSchedulerEventHandler("scheduler:native-cycle-feed")?.({
-        payload: { feedId, insertedCount: 0, cycleId },
-      });
-    };
-
     it("re-stashes the unfinished feeds of an interrupted import cycle after the station cycle", async () => {
       // Interval not overdue: an owed `interval-tick` would wait a full interval.
       getE2eConfig.mockReturnValue({ schedulerIntervalMs: 60_000 });
@@ -1909,14 +1924,28 @@ describe("feedSchedulerService", () => {
 
         // OPML import boost starts a scoped cycle; one feed settles, then a
         // station click interrupts it.
-        feedScheduler.boostMany(["import-1", "import-2", "import-3"]);
+        feedScheduler.boostMany(["import-1", "import-2", "import-3", "import-4"]);
         await vi.waitFor(() => {
           expect(previewNativeCycle).toHaveBeenCalledTimes(2);
         });
-        emitNativeFeedSettled("import-1", nativeCycleKey(1));
+        getSchedulerEventHandler("scheduler:native-cycle-feed")?.({
+          payload: {
+            cycleId: nativeCycleKey(1),
+            feeds: [
+              { feedId: "import-1", status: "not-modified", insertedCount: 0 },
+              { feedId: "import-2", status: "not-modified", insertedCount: 0 },
+            ],
+          },
+        });
         feedScheduler.pauseForStationSelection();
         feedScheduler.boostMany(["station-1"]);
-        releaseImport(emptyNativeResult);
+        releaseImport({
+          ...emptyNativeResult,
+          feedResults: [
+            { feedId: "import-3", status: "changed", insertedCount: 1, articleCount: 1, unreadCount: 1 },
+            { feedId: "import-4", status: "cancelled" },
+          ],
+        });
         await settle();
         expect(previewNativeCycle).toHaveBeenCalledTimes(2);
 
@@ -1926,7 +1955,8 @@ describe("feedSchedulerService", () => {
         });
 
         expect(callOptions(2)?.onlyFeedIds).toEqual(["station-1"]);
-        expect(callOptions(3)?.onlyFeedIds).toEqual(["import-2", "import-3"]);
+        expect(callOptions(3)?.onlyFeedIds).toEqual(["import-4"]);
+        expect(syncFeedCountsBatch).not.toHaveBeenCalled();
         expect(getRobustnessSnapshot().counters["scheduler.interruptedScopeRestashed"]).toBe(1);
 
         // No full-library cycle is owed for an interrupted scoped cycle.
@@ -2192,34 +2222,42 @@ describe("feedSchedulerService", () => {
       });
     });
 
-    it("reports cancelled native per-feed results in the cycle stats", async () => {
+    it("does not emit feed-failed for cancelled outcomes in a native progress batch", async () => {
       getE2eConfig.mockReturnValue(null);
       isNativeFeedIngestionEnabled.mockReturnValue(true);
       const cancelled = JSON.stringify({ code: "FEED_REQUEST_CANCELLED", message: "Feed request was cancelled." });
-      previewNativeCycle.mockResolvedValue({
-        plan: { prioritized: [], skippedBackoffCount: 0, skippedSuppressedCount: 0 },
-        queuedCount: 3,
-        executedFeedCount: 3,
-        changedFeeds: 0,
-        notModifiedFeeds: 1,
-        failedFeeds: 2,
-        insertedArticles: 0,
-        feedResults: [
-          { feedId: "feed-1", status: "not-modified", insertedCount: 0 },
-          { feedId: "feed-2", status: "failed", error: cancelled },
-          { feedId: "feed-3", status: "failed", error: "network down" },
-        ],
+      const feedResults = [
+        { feedId: "feed-1", status: "not-modified", insertedCount: 0 },
+        // An earlier Rust build may still label a structured cancellation failed.
+        { feedId: "feed-2", status: "failed", error: cancelled },
+        { feedId: "feed-3", status: "failed", error: "network down" },
+      ];
+      previewNativeCycle.mockImplementation(async (request: { cycleId: string }) => {
+        getSchedulerEventHandler("scheduler:native-cycle-feed")?.({
+          payload: { cycleId: request.cycleId, feeds: feedResults },
+        });
+        return { insertedArticles: 0, feedResults };
       });
+      const events: Array<{ type: string; feedId?: string }> = [];
+      const unsubscribe = feedScheduler.on((event) => events.push(event));
 
-      await feedScheduler.start();
-      getSchedulerEventHandler("scheduler:cycle-tick")?.();
-      await vi.waitFor(() => {
+      try {
+        await feedScheduler.start();
+        getSchedulerEventHandler("scheduler:cycle-tick")?.();
+        await vi.waitFor(() => {
+          expect(events.some((event) => event.type === "cycle-complete")).toBe(true);
+        });
+        expect(events.filter((event) => event.type === "feed-failed")).toEqual([
+          { type: "feed-failed", feedId: "feed-3", error: "network down" },
+        ]);
         expect(mockedLogger.info).toHaveBeenCalledWith(
-          "Scheduler",
-          "Native background refresh cycle stats",
-          expect.objectContaining({ failedFeeds: 2, cancelledFeeds: 1 }),
+          "Scheduler", "Native background refresh cycle stats",
+          expect.objectContaining({ failedFeeds: 1, cancelledFeeds: 1 }),
         );
-      });
+        expect(feedStoreModule.update).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+      }
     });
   });
 });

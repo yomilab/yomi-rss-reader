@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
-import CloseIcon from '@mui/icons-material/Close';
-import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
-import ChevronRightIcon from '@mui/icons-material/ChevronRight';
+import { Close as CloseIcon, ChevronLeft as ChevronLeftIcon, ChevronRight as ChevronRightIcon } from '@/components/common/Icons';
 import type { ArticleImageOpenDetail } from '@/components/common/ArticleContent';
 import { keybindingService } from '@/services/shortcuts/shortcutService';
 import './ArticleImageLightbox.css';
@@ -87,7 +85,7 @@ export const ArticleImageLightbox = ({ detail, onClose }: ArticleImageLightboxPr
         aria-label="Close image"
         onClick={(event) => { event.stopPropagation(); onClose(); }}
       >
-        <CloseIcon fontSize="small" />
+        <CloseIcon sx={{ fontSize: 'var(--widget-button-icon-size)' }} />
       </button>
 
       {count > 1 && (

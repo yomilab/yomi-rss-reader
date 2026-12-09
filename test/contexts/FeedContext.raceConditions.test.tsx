@@ -84,7 +84,6 @@ vi.mock('@/services/articles/articleConverter', () => ({
 vi.mock('@/services/saved/savedArticlesService', () => ({
   savedArticlesService: {
     querySavedViewArticles: vi.fn(),
-    enrichSavedViewArticlesMeta: vi.fn(),
   },
 }));
 
@@ -147,6 +146,7 @@ type MockArticleQuery = {
     hash: string;
   };
   includeTotal?: boolean;
+  countOnly?: boolean;
   limit?: number;
 };
 
@@ -218,7 +218,6 @@ describe('FeedContext Cross-Type Race Conditions', () => {
     (feedsFetcher.fetchFeedNetworkWithCache as vi.Mock).mockReset().mockResolvedValue(feedNetworkDataResult());
     (convertFeedItemsToArticles as vi.Mock).mockReset().mockResolvedValue([]);
     (savedArticlesService.querySavedViewArticles as vi.Mock).mockReset().mockResolvedValue({ articles: [], total: 0 });
-    (savedArticlesService.enrichSavedViewArticlesMeta as vi.Mock).mockReset().mockImplementation((articles: Article[]) => Promise.resolve(articles));
     (tagsManager.getFeedsByTag as vi.Mock).mockReset().mockResolvedValue([]);
 
     container = document.createElement('div');
@@ -1612,9 +1611,6 @@ describe('FeedContext Cross-Type Race Conditions', () => {
         })
       ),
     );
-    (savedArticlesService.enrichSavedViewArticlesMeta as vi.Mock).mockImplementation(
-      async (articles: Article[]) => articles,
-    );
 
     act(() => {
       root.render(
@@ -1628,13 +1624,77 @@ describe('FeedContext Cross-Type Race Conditions', () => {
       await latestContext!.selectSmartView('saved');
     });
     await waitForExpectation(() => expect(latestContext!.articles[0]?.hash).toBe('saved-1'));
-    expect(savedArticlesService.enrichSavedViewArticlesMeta).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       await latestContext!.searchCurrentSource('match');
     });
     expect(latestContext!.articles.map((article) => article.hash)).toEqual(['saved-match']);
-    expect(savedArticlesService.enrichSavedViewArticlesMeta).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Saved out of feed snapshots and strips opened article bodies from list mutations', async () => {
+    const feedRow = createArticle('feed-row', 'feed-a');
+    const saved = {
+      ...createArticle('saved-row', 'saved'),
+      content: '',
+      saved: true,
+      savedArticleId: 'snapshot-1',
+    };
+    const freshFeed = stationFeed('feed-a', { lastFetched: new Date() });
+    (feedsManager.getFeedById as Mock).mockResolvedValue(freshFeed);
+    (feedStore.getById as Mock).mockResolvedValue(freshFeed);
+    (articleStore.query as Mock).mockResolvedValue({ articles: [feedRow], total: 1, hasMore: false });
+    (savedArticlesService.querySavedViewArticles as Mock).mockImplementation(async (
+      _limit: number,
+      _offset: number | undefined,
+      _text: string | undefined,
+      _total: boolean | undefined,
+      _epoch: string | undefined,
+      cursor?: { date: string; id: string },
+    ) => ({
+      articles: cursor ? [{ ...saved, hash: 'saved-next', savedArticleId: 'snapshot-2' }] : [saved],
+      total: 2,
+      hasMore: !cursor,
+    }));
+    const sourceSnapshots = vi.spyOn(Map.prototype, 'set');
+    try {
+      act(() => { root.render(<FeedProvider><Probe /></FeedProvider>); });
+      await waitForExpectation(() => expect(latestContext).not.toBeNull());
+      await act(async () => {
+        void latestContext!.selectFeed('feed-a', 'https://feed-a.example.com', 'Feed A');
+      });
+      await waitForExpectation(() => {
+        expect(latestContext!.articles[0]?.hash).toBe(feedRow.hash);
+        expect(latestContext!.isLoadingArticles).toBe(false);
+      });
+      act(() => {
+        latestContext!.updateArticleInList(feedRow.hash, { read: true }, feedRow);
+      });
+      expect(latestContext!.articles[0]).toMatchObject({ content: '', read: true });
+      expect(feedRow.content).toBe('<p>feed-row</p>');
+      expect(sourceSnapshots).toHaveBeenCalledWith('feed:feed-a', expect.objectContaining({
+        list: [expect.objectContaining({ hash: feedRow.hash, content: '' })],
+      }));
+
+      await act(async () => {
+        await latestContext!.selectSmartView('saved');
+      });
+      await waitForExpectation(() => expect(latestContext!.articles[0]?.hash).toBe(saved.hash));
+      vi.mocked(articleStore.query).mockClear();
+      await act(async () => {
+        await latestContext!.loadMoreArticles();
+      });
+      expect(savedArticlesService.querySavedViewArticles).toHaveBeenLastCalledWith(
+        100, undefined, undefined, false, undefined, { date: saved.fetchedDate, id: saved.savedArticleId },
+      );
+      expect(latestContext!.articles.map((row) => row.hash)).toEqual(['saved-row', 'saved-next']);
+      expect(articleStore.query).not.toHaveBeenCalled();
+      const cachedSavedRows = sourceSnapshots.mock.calls.some(([key, value]) => (
+        key === 'smart:saved' && value && typeof value === 'object' && 'list' in value && 'query' in value
+      ));
+      expect(cachedSavedRows).toBe(false);
+    } finally {
+      sourceSnapshots.mockRestore();
+    }
   });
 
   it('cancels active search work and settles its promise when the provider unmounts', async () => {
@@ -1749,7 +1809,6 @@ describe('FeedContext Cross-Type Race Conditions', () => {
     });
     (feedsFetcher.fetchFeedNetworkWithCache as vi.Mock).mockReturnValue(fetchDeferred.promise);
     (savedArticlesService.querySavedViewArticles as vi.Mock).mockResolvedValue({ articles: savedArticles, total: 1 });
-    (savedArticlesService.enrichSavedViewArticlesMeta as vi.Mock).mockResolvedValue(savedArticles);
 
     act(() => {
       root.render(
@@ -2692,7 +2751,7 @@ describe('FeedContext Cross-Type Race Conditions', () => {
         if (query.includeTotal === false) {
           return Promise.resolve({ articles: firstPage, total: 0 });
         }
-        if (query.includeTotal === true) {
+        if (query.countOnly) {
           return countDeferred.promise;
         }
       }
@@ -2720,8 +2779,7 @@ describe('FeedContext Cross-Type Race Conditions', () => {
 
     await waitForExpectation(() => {
       expect(articleStore.query).toHaveBeenCalledWith(expect.objectContaining({
-        includeTotal: true,
-        limit: 1,
+        countOnly: true,
         tagName: 'A',
       }));
     });
@@ -2735,7 +2793,7 @@ describe('FeedContext Cross-Type Race Conditions', () => {
       expect(latestContext!.articlesTotalCount).toBe(1);
     });
 
-    countDeferred.resolve({ articles: firstPage.slice(0, 1), total: 500 });
+    countDeferred.resolve({ articles: [], total: 500 });
 
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2764,7 +2822,7 @@ describe('FeedContext Cross-Type Race Conditions', () => {
         if (query.includeTotal === false) {
           return Promise.resolve({ articles: firstPage, total: 0 });
         }
-        if (query.includeTotal === true) {
+        if (query.countOnly) {
           const deferred = createDeferred<{ articles: Article[]; total: number }>();
           countDeferreds.push(deferred);
           return deferred.promise;
@@ -3601,7 +3659,7 @@ describe('FeedContext Cross-Type Race Conditions', () => {
         if (query.tagName !== 'Daily') {
           return Promise.resolve({ articles: [], total: 0 });
         }
-        if (query.includeTotal === true && query.limit === 1 && holdCount) {
+        if (query.countOnly && holdCount) {
           return countDeferred.promise;
         }
         if (dailyMode === 'post') {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { convertFeedItemsToArticles } from "@/services/articles/articleConverter";
-import { parseFeed } from "@/services/feeds/feedsFetcher";
+import { parseFeed } from "@/services/feeds/feedParser";
 import {
   collectPublishDateFieldsFromElement,
   collectPublishDateFieldsFromObject,

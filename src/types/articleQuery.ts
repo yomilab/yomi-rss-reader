@@ -22,6 +22,8 @@ export interface ArticleQuery {
     hash: string;
   };
   includeTotal?: boolean;
+  countOnly?: boolean;
+  omitFeedFavicons?: boolean;
   /** Today view: effective date within the last 24 hours, measured natively per query. */
   today?: boolean;
 }
@@ -30,4 +32,5 @@ export interface ArticleQueryResult {
   articles: Article[];
   total: number;
   cancelled?: boolean;
+  hasMore?: boolean;
 }

@@ -1,16 +1,8 @@
+import type { ListFeedMetadata } from '@/lib/tauriClient/contracts';
 import type { Feed } from '@/services/feeds/types';
-import type { Article } from '@/types/article';
+import type { Article, ArticleFeedPresentation } from '@/types/article';
 
-type InternedFeedMetadata = Pick<
-  Article,
-  | 'feedUrl'
-  | 'feedTitle'
-  | 'feedFavicon'
-  | 'feedFaviconHasTransparency'
-  | 'feedFaviconBgLight'
-  | 'feedFaviconBgDark'
-  | 'feedImage'
->;
+type InternedFeedMetadata = Pick<Article, 'feedUrl'> & ArticleFeedPresentation;
 
 /** One entry per library feed is enough; cap above any realistic feed count. */
 const MAX_INTERNED_FEED_METADATA_ENTRIES = 512;
@@ -32,72 +24,56 @@ const rememberInternedFeedMetadata = (feedId: string, metadata: InternedFeedMeta
   return metadata;
 };
 
-const hasFeedMetadata = (article: Article): boolean => (
-  article.feedUrl !== ''
-  || article.feedTitle !== undefined
-  || article.feedFavicon !== undefined
-  || article.feedFaviconHasTransparency !== undefined
-  || article.feedFaviconBgLight !== undefined
-  || article.feedFaviconBgDark !== undefined
-  || article.feedImage !== undefined
-);
-
-const toInternedFeedMetadata = (article: Article): InternedFeedMetadata => ({
-  feedUrl: article.feedUrl,
-  feedTitle: article.feedTitle,
-  feedFavicon: article.feedFavicon,
-  feedFaviconHasTransparency: article.feedFaviconHasTransparency,
-  feedFaviconBgLight: article.feedFaviconBgLight,
-  feedFaviconBgDark: article.feedFaviconBgDark,
-  feedImage: article.feedImage,
-});
-
-const mergeInternedFeedMetadata = (
-  existing: InternedFeedMetadata,
-  incoming: InternedFeedMetadata,
-): InternedFeedMetadata => ({
-  feedUrl: incoming.feedUrl || existing.feedUrl,
-  feedTitle: incoming.feedTitle ?? existing.feedTitle,
-  feedFavicon: incoming.feedFavicon ?? existing.feedFavicon,
-  feedFaviconHasTransparency: incoming.feedFaviconHasTransparency ?? existing.feedFaviconHasTransparency,
-  feedFaviconBgLight: incoming.feedFaviconBgLight ?? existing.feedFaviconBgLight,
-  feedFaviconBgDark: incoming.feedFaviconBgDark ?? existing.feedFaviconBgDark,
-  feedImage: incoming.feedImage ?? existing.feedImage,
-});
+function internFeedMetadata(feedId: string, incoming: InternedFeedMetadata): InternedFeedMetadata {
+  const existing = internedFeedMetadataById.get(feedId);
+  const matches = existing
+    && existing.feedUrl === incoming.feedUrl
+    && existing.feedTitle === incoming.feedTitle
+    && existing.feedEmoji === incoming.feedEmoji
+    && existing.feedFavicon === incoming.feedFavicon
+    && existing.feedFaviconStored === incoming.feedFaviconStored
+    && existing.feedFaviconColor === incoming.feedFaviconColor
+    && existing.feedFaviconHasTransparency === incoming.feedFaviconHasTransparency
+    && existing.feedFaviconBgLight === incoming.feedFaviconBgLight
+    && existing.feedFaviconBgDark === incoming.feedFaviconBgDark
+    && existing.feedImage === incoming.feedImage;
+  return rememberInternedFeedMetadata(feedId, matches ? existing : incoming);
+}
 
 /**
- * Reuse one feed-metadata object per feed id so long infinite-scroll sessions do
- * not retain duplicate favicon/title strings on every article row.
+ * Intern one authoritative metadata object per feed on the page. A cleared
+ * favicon, emoji or image replaces any value retained from a previous page.
  */
+export function internListFeedMetadata(feedId: string, feed: ListFeedMetadata): InternedFeedMetadata {
+  return internFeedMetadata(feedId, {
+    feedUrl: feed.url,
+    feedTitle: feed.title,
+    feedEmoji: feed.emoji ?? undefined,
+    feedFavicon: feed.favicon ?? undefined,
+    feedFaviconStored: feed.faviconStored,
+    feedFaviconColor: feed.faviconColor ?? undefined,
+    feedFaviconHasTransparency: feed.faviconHasTransparency ?? undefined,
+    feedFaviconBgLight: feed.faviconBgLight ?? undefined,
+    feedFaviconBgDark: feed.faviconBgDark ?? undefined,
+    feedImage: feed.feedImage ?? undefined,
+  });
+}
+
 export function internArticleFeedMetadata(article: Article): Article {
-  if (!hasFeedMetadata(article)) {
-    return article;
-  }
-
-  const incoming = toInternedFeedMetadata(article);
-  const existing = internedFeedMetadataById.get(article.feedId);
-  const interned = existing ? mergeInternedFeedMetadata(existing, incoming) : incoming;
-  const cached = rememberInternedFeedMetadata(article.feedId, interned);
-
-  if (
-    existing
-    && cached.feedUrl === existing.feedUrl
-    && cached.feedTitle === existing.feedTitle
-    && cached.feedFavicon === existing.feedFavicon
-    && cached.feedFaviconHasTransparency === existing.feedFaviconHasTransparency
-    && cached.feedFaviconBgLight === existing.feedFaviconBgLight
-    && cached.feedFaviconBgDark === existing.feedFaviconBgDark
-    && cached.feedImage === existing.feedImage
-  ) {
-    return {
-      ...article,
-      ...existing,
-    };
-  }
-
   return {
     ...article,
-    ...cached,
+    ...internFeedMetadata(article.feedId, {
+      feedUrl: article.feedUrl,
+      feedTitle: article.feedTitle,
+      feedEmoji: article.feedEmoji,
+      feedFavicon: article.feedFavicon,
+      feedFaviconStored: article.feedFaviconStored,
+      feedFaviconColor: article.feedFaviconColor,
+      feedFaviconHasTransparency: article.feedFaviconHasTransparency,
+      feedFaviconBgLight: article.feedFaviconBgLight,
+      feedFaviconBgDark: article.feedFaviconBgDark,
+      feedImage: article.feedImage,
+    }),
   };
 }
 
@@ -118,7 +94,7 @@ export function slimArticleForList(article: Article): Article {
     ...listArticle
   } = article;
 
-  return listArticle;
+  return { ...listArticle, content: '' };
 }
 
 export function prepareArticleForList(article: Article): Article {

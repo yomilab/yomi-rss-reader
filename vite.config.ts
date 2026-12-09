@@ -14,8 +14,9 @@ export default defineConfig(async () => ({
   },
 
   build: {
-    // Main renderer bundle includes React, MUI, parsers, and article UI; splitting would add complexity for little gain in a desktop Tauri app.
-    chunkSizeWarningLimit: 2500,
+    // The offline emoji catalog lives in its own on-demand chunk.
+    chunkSizeWarningLimit: 650,
+    assetsInlineLimit: (filePath) => /[/\\]kiji-logo[^/\\]*\.png$/.test(filePath) ? false : undefined,
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`

@@ -3,7 +3,9 @@ import {
   clearArticleListMemoryCaches,
   getInternedFeedMetadataCountForTests,
   removeArticleFeedMetadata,
+  slimArticleForList,
 } from '@/services/articles/articleListMemory';
+import { recordToArticle } from '@/stores/articleStore';
 import {
   LIBRARY_SCENARIO,
   TECH_STATION_SCENARIO,
@@ -34,6 +36,29 @@ const buildScrollOptions = (
 describe('articleListMemory load + RAM scenarios', () => {
   beforeEach(() => {
     clearArticleListMemoryCaches();
+  });
+
+  it('drops full HTML before retaining a list row and keeps reader metadata', () => {
+    const [record] = buildRealisticArticleRecordPage(0, 1, buildScrollOptions(LIBRARY_SCENARIO));
+    const opened = recordToArticle({
+      ...record,
+      content: '<p>' + 'article body '.repeat(4_000) + '</p>',
+      metadata: {
+        summary: 'large unused metadata',
+        previewImage: 'https://example.com/preview.jpg',
+        enclosures: [{ url: 'https://example.com/podcast.mp3', type: 'audio/mpeg' }],
+        duration: 40,
+      },
+    });
+    const listRow = slimArticleForList(opened);
+    expect(listRow).toMatchObject({
+      content: '',
+      previewImage: 'https://example.com/preview.jpg',
+      enclosures: [{ url: 'https://example.com/podcast.mp3', type: 'audio/mpeg' }],
+      duration: 40,
+    });
+    expect(listRow).not.toHaveProperty('summary');
+    expect(opened.content).toContain('article body');
   });
 
   it.each([

@@ -57,10 +57,9 @@ export function useSecondaryWindowPayload<T>({
   const [payload, setPayload] = useState<T | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [retryToken, setRetryToken] = useState(0);
   const loadPayloadRef = useRef(loadPayload);
   const timeoutMsRef = useRef(timeoutMs);
-  const loadGenerationRef = useRef(0);
+  const reloadRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     loadPayloadRef.current = loadPayload;
@@ -71,51 +70,48 @@ export function useSecondaryWindowPayload<T>({
   }, [timeoutMs]);
 
   const retry = useCallback(() => {
-    setRetryToken((token) => token + 1);
+    reloadRef.current?.();
   }, []);
 
   useEffect(() => {
     let mounted = true;
-    const generation = loadGenerationRef.current + 1;
-    loadGenerationRef.current = generation;
-    setErrorMessage(null);
-    setIsLoading(true);
+    let generation = 0;
 
-    const timeout = timeoutMsRef.current;
-    const loadPromise = timeout
-      ? withTimeout(loadPayloadRef.current(), timeout)
-      : loadPayloadRef.current();
+    const load = () => {
+      if (!mounted) return;
+      const request = ++generation;
+      setErrorMessage(null);
+      setIsLoading(true);
 
-    void loadPromise
-      .then((nextPayload) => {
-        if (!mounted || loadGenerationRef.current !== generation) {
-          return;
-        }
-        setPayload(nextPayload);
-        setIsLoading(false);
-      })
-      .catch((error: unknown) => {
-        if (!mounted || loadGenerationRef.current !== generation) {
-          return;
-        }
-        const message = error instanceof Error ? error.message : String(error);
-        logger.error(logCategory, emptyMessage, { error: message });
-        setPayload(null);
-        setErrorMessage(message);
-        setIsLoading(false);
-      });
+      const payloadRequest = Promise.resolve().then(() => loadPayloadRef.current());
+      void withTimeout(payloadRequest, timeoutMsRef.current ?? 0)
+        .then((nextPayload) => {
+          if (!mounted || generation !== request) return;
+          setPayload(nextPayload);
+          setIsLoading(false);
+        })
+        .catch((error: unknown) => {
+          if (!mounted || generation !== request) return;
+          const message = error instanceof Error ? error.message : String(error);
+          logger.error(logCategory, emptyMessage, { error: message });
+          setPayload(null);
+          setErrorMessage(message);
+          setIsLoading(false);
+        });
+    };
 
-    const removeOpenListener = createDeferredUnsubscribe(
-      listen(eventName, () => {
-        setRetryToken((token) => token + 1);
-      }),
-    );
+    reloadRef.current = load;
+    const subscription = listen(eventName, load);
+    const removeOpenListener = createDeferredUnsubscribe(subscription);
+    // Register first so a reopen cannot fall between the first read and the listener.
+    void subscription.then(load, load);
 
     return () => {
       mounted = false;
+      reloadRef.current = null;
       removeOpenListener();
     };
-  }, [emptyMessage, eventName, logCategory, retryToken, timeoutMs]);
+  }, [emptyMessage, eventName, logCategory]);
 
   return { payload, errorMessage, isLoading, retry };
 }

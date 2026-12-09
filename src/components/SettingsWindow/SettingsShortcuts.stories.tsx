@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
 import { SettingsPane } from './settingsControls';
 import { ShortcutsPane } from './panes/ShortcutsPane';
+import './SecondaryWindowChrome.css';
 import './SettingsWindow.css';
 
 // Settings → Shortcuts on its own; the pane reads only static shortcut labels.

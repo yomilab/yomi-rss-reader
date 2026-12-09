@@ -1,9 +1,25 @@
 import { tauriClient } from '@/lib/tauriClient';
 import type { SavedArticleRecord } from '@/lib/tauriClient/contracts';
-import type { Article, SavedArticle } from '@/types/article';
+import type { Article, ArticleFeedPresentation, ArticleMediaMetadata, SavedArticle } from '@/types/article';
+import { internListFeedMetadata } from './articleListMemory';
+import { normalizeEnclosures } from './normalizeEnclosures';
 
-function toSavedArticle(record: SavedArticleRecord): SavedArticle {
-  const metadata = (record.metadata ?? {}) as Partial<SavedArticle>;
+export interface SavedArticleCursor {
+  date: string;
+  id: string;
+}
+
+function toSavedArticle(
+  record: SavedArticleRecord,
+  feed?: ArticleFeedPresentation & Pick<Article, 'feedUrl'>,
+): SavedArticle {
+  const metadata = (record.metadata ?? {}) as ArticleMediaMetadata;
+  const audio = metadata.audioUrl ? [{
+    url: metadata.audioUrl,
+    type: metadata.audioMimeType,
+    duration: metadata.audioDuration,
+  }] : undefined;
+  const enclosures = normalizeEnclosures(metadata.enclosures) ?? normalizeEnclosures(audio);
   return {
     id: record.id,
     articleHash: record.articleHash,
@@ -16,15 +32,21 @@ function toSavedArticle(record: SavedArticleRecord): SavedArticle {
     savedDate: record.savedDate,
     lastReadAt: record.lastReadAt ?? undefined,
     feedId: record.feedId ?? 'saved',
-    feedUrl: record.feedUrl ?? '',
-    feedTitle: record.feedTitle ?? undefined,
     feedFavicon: record.feedFavicon ?? undefined,
     feedFaviconHasTransparency: record.feedFaviconHasTransparency ?? undefined,
     feedFaviconBgLight: record.feedFaviconBgLight ?? undefined,
     feedFaviconBgDark: record.feedFaviconBgDark ?? undefined,
-    previewImage: record.previewImage ?? metadata.previewImage,
-    enclosures: metadata.enclosures,
-    duration: metadata.duration,
+    feedImage: record.feedImage ?? undefined,
+    ...feed,
+    feedUrl: record.feedUrl || feed?.feedUrl || '',
+    feedTitle: record.feedTitle || feed?.feedTitle,
+    leadImage: metadata.leadImage,
+    audioUrl: metadata.audioUrl,
+    audioDuration: metadata.audioDuration,
+    audioMimeType: metadata.audioMimeType,
+    previewImage: record.previewImage || metadata.previewImage || metadata.leadImage,
+    enclosures,
+    duration: metadata.duration ?? metadata.audioDuration,
     episodeNumber: metadata.episodeNumber,
     seasonNumber: metadata.seasonNumber,
     highlights: Array.isArray(record.highlights) ? record.highlights as SavedArticle['highlights'] : [],
@@ -54,6 +76,10 @@ function toSavedRecord(article: Article, id: string): SavedArticleRecord {
     feedImage: article.feedImage ?? null,
     previewImage: article.previewImage ?? null,
     metadata: {
+      leadImage: article.leadImage,
+      audioUrl: article.audioUrl,
+      audioDuration: article.audioDuration,
+      audioMimeType: article.audioMimeType,
       enclosures: article.enclosures,
       duration: article.duration,
       episodeNumber: article.episodeNumber,
@@ -96,7 +122,7 @@ class SavedArticlesManager {
   }
 
   async getAllSavedArticles(): Promise<SavedArticle[]> {
-    return (await tauriClient.saved.listAll()).map(toSavedArticle);
+    return (await tauriClient.saved.listAll()).map((record) => toSavedArticle(record));
   }
 
   async querySavedArticles(
@@ -105,6 +131,7 @@ class SavedArticlesManager {
     searchText?: string,
     includeTotal?: boolean,
     searchEpoch?: string,
+    cursor?: SavedArticleCursor,
   ) {
     const result = await tauriClient.saved.query({
       limit,
@@ -112,11 +139,24 @@ class SavedArticlesManager {
       searchText,
       includeTotal,
       searchEpoch,
+      includeContent: false,
+      cursorDate: cursor?.date,
+      cursorId: cursor?.id,
     });
+    const feedMetaById = new Map(Object.entries(result.feedMetaById ?? {}).map(([id, feed]) => [
+      id,
+      internListFeedMetadata(id, feed),
+    ]));
     return {
-      articles: result.articles.map(toSavedArticle),
+      articles: result.articles.map((record) => toSavedArticle(
+        record,
+        record.feedId ? feedMetaById.get(record.feedId) : undefined,
+      )),
       total: result.total,
       cancelled: result.cancelled,
+      hasMore: result.hasMore,
+      nextCursorDate: result.nextCursorDate,
+      nextCursorId: result.nextCursorId,
       searchSnippets: result.searchSnippets ?? {},
     };
   }
