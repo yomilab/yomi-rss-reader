@@ -5,17 +5,17 @@
 
 /** Common sans-serif fallback – shared by UI and article sans-serif options */
 const SANS_SERIF_FALLBACK =
-  "system-ui, -apple-system, 'PingFang SC', sans-serif";
+  "system-ui, -apple-system, 'Yomi CJK Sans', 'PingFang SC', 'Hiragino Sans GB', sans-serif";
 
 /** Shared CJK fallback chain across Chinese/Japanese/Korean font choices */
 const CJK_FALLBACK =
-  "system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans', 'Yu Gothic', 'Meiryo', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Microsoft YaHei', 'Heiti SC', 'STHeiti', 'SimHei', sans-serif";
+  "'Yomi CJK Sans', 'PingFang SC', 'Hiragino Sans GB', 'Hiragino Sans', 'Yu Gothic', 'Meiryo', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Microsoft YaHei', 'Heiti SC', 'STHeiti', 'SimHei', sans-serif";
 
 /** Common serif fallback – shared by Georgia and Charter */
 const SERIF_FALLBACK = "'Times New Roman', Times, serif";
 
 /** Serif fallback with Song/Mincho CJK faces so mixed-script text stays serif */
-const SERIF_CJK_FALLBACK = "'Songti SC', 'Hiragino Mincho ProN', 'Times New Roman', serif";
+const SERIF_CJK_FALLBACK = "'Yomi CJK Serif', 'Songti SC', 'Hiragino Mincho ProN', 'Times New Roman', serif";
 
 function stack(primary: string, fallback: string = SANS_SERIF_FALLBACK): string {
   return primary ? `${primary}, ${fallback}` : fallback;

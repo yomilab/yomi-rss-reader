@@ -1,11 +1,11 @@
 /* Theme CSS Variables */
 :root {
   /* Font Families - Configurable in settings */
-  --font-family-ui: 'Google Sans', system-ui, -apple-system, 'PingFang SC', sans-serif;
-  --font-family-article-title: 'Aktiv Grotesk', system-ui, -apple-system, 'PingFang SC', sans-serif;
-  --font-family-article-content: 'Aktiv Grotesk', system-ui, -apple-system, 'PingFang SC', sans-serif;
-  --font-family-article-no-ascii: 'Aktiv Grotesk', system-ui, -apple-system, 'PingFang SC', sans-serif;
-  --font-family-article-content-serif: 'Iowan Old Style', 'Charter', 'Georgia', serif;
+  --font-family-ui: 'Google Sans', system-ui, -apple-system, 'Yomi CJK Sans', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+  --font-family-article-title: 'Aktiv Grotesk', system-ui, -apple-system, 'Yomi CJK Sans', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+  --font-family-article-content: 'Aktiv Grotesk', system-ui, -apple-system, 'Yomi CJK Sans', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+  --font-family-article-no-ascii: 'Yomi CJK Sans', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+  --font-family-article-content-serif: 'Iowan Old Style', 'Charter', 'Georgia', 'Yomi CJK Serif', 'Songti SC', serif;
   --article-content-font-family: var(--font-family-article-content);
 
   /* System accent color (macOS highlight color) - will be set dynamically */
@@ -17,7 +17,7 @@
   --max-article-width: 750px;
   --max-article-content-width: 720px;
   --article-content-font-size: 18px;
-  --article-content-font-weight: 500;
+  --article-content-font-weight: 400;
   --article-content-line-height: 1.8;
   --article-content-letter-spacing: 0em;
   --article-content-word-spacing: 0em;

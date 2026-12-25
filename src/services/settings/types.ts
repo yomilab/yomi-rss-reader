@@ -119,7 +119,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   readingLayout: {
     enabled: false,
     fontSize: 18,
-    fontWeight: 500,
+    fontWeight: 400,
     lineSpacing: 1.8,
     characterSpacing: 0,
     wordSpacing: 0,

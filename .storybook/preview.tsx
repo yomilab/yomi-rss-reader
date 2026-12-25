@@ -12,6 +12,7 @@ import { normalizeArticleListDensity } from '../src/lib/articleListDensity';
 import '../src/styles/google-sans.css';
 import '../src/styles/golos-text.css';
 import '../src/styles/aktiv-grotesk.css';
+import '../src/styles/cjk-fonts.css';
 import '../src/styles/theme.css';
 import '../src/styles/framework/index.css';
 import '../src/styles/base.css';
@@ -114,7 +115,7 @@ function ThemeDebugRoot({
     document.documentElement.style.setProperty('--max-article-width', '750px');
     document.documentElement.style.setProperty('--max-article-content-width', '720px');
     document.documentElement.style.setProperty('--article-content-font-size', '18px');
-    document.documentElement.style.setProperty('--article-content-font-weight', String(readerTheme?.contentFontWeight ?? 500));
+    document.documentElement.style.setProperty('--article-content-font-weight', String(readerTheme?.contentFontWeight ?? 400));
     document.documentElement.style.setProperty('--article-content-line-height', String(readerTheme?.contentLineHeight ?? 1.8));
     // Production ThemeProvider sets article fonts inline the same way (default fonts only).
     if (readerTheme) {

@@ -1,0 +1,82 @@
+/* Bilingual CJK font-face mapping (Choice 1 v1.1).
+   Maps Chinese/CJK Unicode blocks cleanly to PingFang SC Regular/Medium/Semibold
+   and Hiragino Sans GB W6 for 700-900 bold weights so bold Hanzi stay crisp
+   without faux-bold smear or unintended Japanese glyph fallback. */
+
+@font-face {
+  font-family: 'Yomi CJK Sans';
+  src:
+    local('PingFang SC Regular'),
+    local('PingFangSC-Regular'),
+    local('Hiragino Sans GB W3'),
+    local('HiraginoSansGB-W3'),
+    local('Noto Sans CJK SC Regular'),
+    local('Microsoft YaHei');
+  font-weight: 100 499;
+  font-style: normal;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: 'Yomi CJK Sans';
+  src:
+    local('PingFang SC Medium'),
+    local('PingFangSC-Medium'),
+    local('Hiragino Sans GB W3'),
+    local('HiraginoSansGB-W3'),
+    local('Noto Sans CJK SC Medium');
+  font-weight: 500;
+  font-style: normal;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: 'Yomi CJK Sans';
+  src:
+    local('PingFang SC Semibold'),
+    local('PingFangSC-Semibold'),
+    local('Hiragino Sans GB W6'),
+    local('HiraginoSansGB-W6'),
+    local('Noto Sans CJK SC DemiLight');
+  font-weight: 600;
+  font-style: normal;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: 'Yomi CJK Sans';
+  src:
+    local('Hiragino Sans GB W6'),
+    local('HiraginoSansGB-W6'),
+    local('PingFang SC Semibold'),
+    local('PingFangSC-Semibold'),
+    local('Noto Sans CJK SC Bold'),
+    local('Microsoft YaHei Bold');
+  font-weight: 700 900;
+  font-style: normal;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: 'Yomi CJK Serif';
+  src:
+    local('Songti SC Regular'),
+    local('STSongti-SC-Regular'),
+    local('Noto Serif CJK SC Regular'),
+    local('STSong');
+  font-weight: 100 599;
+  font-style: normal;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: 'Yomi CJK Serif';
+  src:
+    local('Songti SC Bold'),
+    local('STSongti-SC-Bold'),
+    local('Noto Serif CJK SC Bold'),
+    local('STSong');
+  font-weight: 600 900;
+  font-style: normal;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}

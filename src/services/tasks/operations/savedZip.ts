@@ -8,6 +8,82 @@ import type {
   SavedArticlesImportTaskPayload, SavedArticlesImportTaskResult,
 } from '../helperTaskContracts';
 
+const formatYamlDoubleQuoted = (value: string): string => {
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+  return `"${escaped}"`;
+};
+
+const normalizeHeadingForCompare = (value: string): string => {
+  let text = value.trim();
+  const linkMatch = /^\[([^\]]+)\]\([^)]+\)$/.exec(text);
+  if (linkMatch) {
+    text = linkMatch[1];
+  }
+  return text
+    .replace(/^[*_`]+|[*_`]+$/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+};
+
+const stripDuplicateLeadingTitleHeading = (markdownBody: string, title: string): string => {
+  const normalizedTitle = normalizeHeadingForCompare(title);
+  if (!normalizedTitle) return markdownBody;
+
+  const trimmed = markdownBody.replace(/^[\uFEFF\s]+/, '');
+  const lines = trimmed.split('\n');
+  if (lines.length === 0) return markdownBody;
+
+  const firstClean = lines[0].replace(/\r$/, '').trim();
+  if (firstClean.startsWith('# ')) {
+    const headingText = firstClean.slice(2).replace(/#+$/, '').trim();
+    if (normalizeHeadingForCompare(headingText) === normalizedTitle) {
+      return lines.slice(1).join('\n').replace(/^[\r\n]+/, '');
+    }
+  }
+
+  if (lines.length >= 2) {
+    const secondClean = lines[1].replace(/\r$/, '').trim();
+    if (
+      secondClean.length >= 3
+      && /^=+$/.test(secondClean)
+      && normalizeHeadingForCompare(firstClean) === normalizedTitle
+    ) {
+      return lines.slice(2).join('\n').replace(/^[\r\n]+/, '');
+    }
+  }
+
+  return markdownBody;
+};
+
+/**
+ * Extracts the article body from either the current YAML-frontmatter export
+ * (`---\ntitle: ...\n---\n\n<body>`) or legacy `# Title\nSource: ...\n\n---\n\n<body>`
+ * archives without truncating horizontal rules (`---`) inside the body.
+ */
+export const extractSavedMarkdownBody = (mdText: string): string | undefined => {
+  const normalized = mdText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  if (normalized.startsWith('---\n')) {
+    const closingMatch = /\n(?:---|\.\.\.)(?:\n|$)/.exec(normalized.slice(3));
+    if (closingMatch) {
+      const bodyStart = 3 + closingMatch.index + closingMatch[0].length;
+      return normalized.slice(bodyStart).trim();
+    }
+  }
+
+  const parts = normalized.split('---\n\n');
+  if (parts.length > 1) {
+    return parts.slice(1).join('---\n\n').trim();
+  }
+  return undefined;
+};
+
 export const exportSavedArticlesTask = async (
   payload: SavedArticlesExportTaskPayload,
 ): Promise<SavedArticlesExportTaskResult> => {
@@ -34,8 +110,29 @@ export const exportSavedArticlesTask = async (
     } catch {
       markdownBody = content;
     }
+    markdownBody = stripDuplicateLeadingTitleHeading(markdownBody, safeTitle).replace(/^\n+|\n+$/g, '');
 
-    const markdown = `# ${safeTitle}\nSource: ${article.link || 'unknown'}\n\n---\n\n${markdownBody}`;
+    const frontmatterLines = [
+      '---',
+      `title: ${formatYamlDoubleQuoted(safeTitle)}`,
+      `source: ${formatYamlDoubleQuoted((article.link || '').trim() || 'unknown')}`,
+    ];
+    if (article.author?.trim()) {
+      frontmatterLines.push(`author: ${formatYamlDoubleQuoted(article.author.trim())}`);
+    }
+    if (article.feedTitle?.trim()) {
+      frontmatterLines.push(`feed: ${formatYamlDoubleQuoted(article.feedTitle.trim())}`);
+    }
+    if (article.publishedDate?.trim()) {
+      frontmatterLines.push(`published: ${formatYamlDoubleQuoted(article.publishedDate.trim())}`);
+    }
+    if (article.savedDate?.trim()) {
+      frontmatterLines.push(`saved: ${formatYamlDoubleQuoted(article.savedDate.trim())}`);
+    }
+    frontmatterLines.push('---');
+
+    const frontmatter = frontmatterLines.join('\n');
+    const markdown = markdownBody ? `${frontmatter}\n\n${markdownBody}\n` : `${frontmatter}\n`;
     const fileName = `${filenameService.sanitizeFilename(safeTitle)}.md`;
     articlesFolder?.file(fileName, markdown);
   }
@@ -133,9 +230,9 @@ export const importSavedArticlesTask = async (
       }
 
       const mdText = await mdFile.async('text');
-      const parts = mdText.split('---\n\n');
-      if (parts.length > 1) {
-        article.content = parts.slice(1).join('---\n\n').trim();
+      const extractedBody = extractSavedMarkdownBody(mdText);
+      if (extractedBody !== undefined) {
+        article.content = extractedBody;
       }
     }
 

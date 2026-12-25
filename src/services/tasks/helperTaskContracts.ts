@@ -52,6 +52,9 @@ export interface ExportArticleData {
   link: string;
   content?: string;
   description?: string;
+  author?: string;
+  feedTitle?: string;
+  publishedDate?: string;
   savedDate?: string;
   fetchedDate?: string;
 }
