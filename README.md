@@ -7,6 +7,8 @@
 [![Build](https://github.com/yomilab/yomi-rss-reader/actions/workflows/build-desktop.yml/badge.svg)](https://github.com/yomilab/yomi-rss-reader/actions/workflows/build-desktop.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](./LICENSE)
 [![Data: 100% local](https://img.shields.io/badge/data-100%25%20local-ff8a3d.svg)](#privacy)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-yomilab-yomi-rss-reader-018bfc33/badge.svg)](https://www.tensorblock.co/mcp/servers/github-yomilab-yomi-rss-reader-018bfc33)
+
 
 **[reader.yomilab.app](https://reader.yomilab.app)** · [Download](https://reader.yomilab.app/download/) · [Changelog](./CHANGELOG.md)
 
