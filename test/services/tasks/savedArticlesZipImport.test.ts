@@ -4,10 +4,18 @@ import {
   getRobustnessSnapshot,
   resetRobustnessMetricsForTests,
 } from '@/services/diagnostics/robustnessMetrics';
-import { HELPER_TASK_KIND, type SavedArticlesImportTaskResult } from '@/services/tasks/helperTaskContracts';
+import {
+  HELPER_TASK_KIND,
+  type SavedArticlesExportTaskResult,
+  type SavedArticlesImportTaskResult,
+} from '@/services/tasks/helperTaskContracts';
 import { runHelperTask } from '@/services/tasks/taskOperations';
 
-const markdown = (title: string, body: string) => `# ${title}\nSource: unknown\n\n---\n\n${body}`;
+const frontmatterMarkdown = (title: string, body: string) =>
+  `---\ntitle: "${title.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"\nsource: "unknown"\n---\n\n${body}\n`;
+
+const legacyMarkdown = (title: string, body: string) =>
+  `# ${title}\nSource: unknown\n\n---\n\n${body}`;
 
 /** Builds a ZIP the way src-tauri saved/export_service.rs does: rows and .md files in the same order. */
 const buildRustStyleExport = async (
@@ -17,7 +25,7 @@ const buildRustStyleExport = async (
   let csv = 'title,url,time_added,tags\n';
   for (const row of rows) {
     csv += `"${row.csvTitle.replace(/"/g, '""')}","${row.url}",1700000000,""\n`;
-    zip.file(`articles/${row.fileName}`, markdown(row.csvTitle, row.body));
+    zip.file(`articles/${row.fileName}`, frontmatterMarkdown(row.csvTitle, row.body));
   }
   zip.file('pocket.csv', csv);
   return zip.generateAsync({ type: 'uint8array' });
@@ -79,7 +87,7 @@ describe('saved articles ZIP import', () => {
       'pocket.csv',
       'title,url,time_added,tags,status\n"Dup","https://c.example/1",1,,"unread"\n"Dup","https://c.example/2",1,,"unread"\n',
     );
-    zip.file('articles/Dup.md', markdown('Dup', 'last written body'));
+    zip.file('articles/Dup.md', legacyMarkdown('Dup', 'last written body'));
 
     const { articles } = await importZip(await zip.generateAsync({ type: 'uint8array' }));
 
@@ -101,7 +109,7 @@ describe('saved articles ZIP import', () => {
         '',
       ].join('\n'),
     );
-    zip.file('articles/Dup.md', markdown('Dup', 'dup body'));
+    zip.file('articles/Dup.md', legacyMarkdown('Dup', 'dup body'));
 
     const { articles } = await importZip(await zip.generateAsync({ type: 'uint8array' }));
 
@@ -111,6 +119,39 @@ describe('saved articles ZIP import', () => {
       'savedZip.markdownLegacyFallback': 1,
       'savedZip.markdownMissing': 1,
     });
+  });
+
+  it('exports YAML frontmatter without a duplicate H1 and round-trips horizontal rules intact', async () => {
+    const exported = (await runHelperTask({
+      taskId: 'zip-export',
+      kind: HELPER_TASK_KIND.SAVED_ARTICLES_EXPORT,
+      payload: {
+        articles: [
+          {
+            title: 'Chip Prices Drop',
+            link: 'https://example.com/chips',
+            content: '<h1>Chip Prices Drop</h1><p>Lead paragraph.</p><hr /><p>After rule.</p>',
+            author: 'Analyst',
+            feedTitle: 'Tech Wire',
+            savedDate: '2026-12-25T09:00:00Z',
+          },
+        ],
+      },
+    })) as SavedArticlesExportTaskResult;
+
+    const zip = await JSZip.loadAsync(exported.zipArrayBuffer);
+    const mdText = await zip.file('articles/Chip Prices Drop.md')?.async('text');
+    expect(mdText).toBeDefined();
+    expect(mdText).toMatch(/^---\ntitle: "Chip Prices Drop"\nsource: "https:\/\/example\.com\/chips"\n/);
+    expect(mdText).toContain('author: "Analyst"\n');
+    expect(mdText).toContain('feed: "Tech Wire"\n');
+    expect(mdText).not.toContain('# Chip Prices Drop');
+    expect(mdText?.endsWith('\n')).toBe(true);
+
+    const { articles } = await importZip(exported.zipArrayBuffer);
+    expect(articles).toHaveLength(1);
+    expect(articles[0].content).toContain('Lead paragraph.');
+    expect(articles[0].content).toContain('After rule.');
   });
 });
 

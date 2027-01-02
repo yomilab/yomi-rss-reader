@@ -80,7 +80,8 @@ export const DarkMode = icon('DarkMode', <path d="M20.8 14A9 9 0 1 1 10 3.2 8 8 
 export const EditOutlined = icon('EditOutlined', <path d="m4 16 11.5-11.5 4 4L8 20H4Zm9.8-9.8 4 4" />);
 export const ErrorOutlineRounded = icon('ErrorOutlineRounded', <>
   <circle cx="12" cy="12" r="8.5" />
-  <path d="M12 7.5v5.4m0 3.4h.01" />
+  <path d="M12 7.5v5.4" />
+  <circle cx="12" cy="16.2" r="1.1" fill="currentColor" stroke="none" />
 </>);
 export const Inventory = icon('Inventory', <>
   <path d="M4.5 9h15v11h-15Z" />
@@ -96,7 +97,10 @@ export const LinkRounded = icon('LinkRounded', (
 ));
 export const ListAltRounded = icon('ListAltRounded', <>
   <rect x="4" y="3.5" width="16" height="17" rx="2" />
-  <path d="M8 8h.01M8 12h.01M8 16h.01M11 8h5m-5 4h5m-5 4h5" />
+  <circle cx="8" cy="8" r="1" fill="currentColor" stroke="none" />
+  <circle cx="8" cy="12" r="1" fill="currentColor" stroke="none" />
+  <circle cx="8" cy="16" r="1" fill="currentColor" stroke="none" />
+  <path d="M11 8h5m-5 4h5m-5 4h5" />
 </>);
 export const MarkEmailRead = icon('MarkEmailRead', (
   <path d="M11 19H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v6M3 7l9 6 9-6m-8 10.5 2.6 2.6 5.4-5.4" />
@@ -105,9 +109,11 @@ export const MarkEmailUnread = icon('MarkEmailUnread', <>
   <path d="M21 11.5V18a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h10M3 7l9 6 3-2" />
   <circle cx="19" cy="6" r="2.5" fill="currentColor" stroke="none" />
 </>);
-export const MoreVert = icon('MoreVert', (
-  <path d="M12 5h.01M12 12h.01M12 19h.01" strokeWidth="3.2" />
-));
+export const MoreVert = icon('MoreVert', <>
+  <circle cx="12" cy="5.5" r="1.75" fill="currentColor" stroke="none" />
+  <circle cx="12" cy="12" r="1.75" fill="currentColor" stroke="none" />
+  <circle cx="12" cy="18.5" r="1.75" fill="currentColor" stroke="none" />
+</>);
 export const Refresh = icon('Refresh', <path d="M19 8a8 8 0 1 0 1 7m-1-11v4h-4" />);
 export const Search = icon('Search', <>
   <circle cx="10.5" cy="10.5" r="6" />

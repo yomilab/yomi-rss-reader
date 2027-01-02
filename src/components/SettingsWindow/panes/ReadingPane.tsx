@@ -76,8 +76,8 @@ export const getReadingSliderConfigs = (): ReadingSliderConfig[] => {
     {
       key: 'fontWeight',
       label: 'Font weight',
-      min: -1,
-      max: 5,
+      min: -2,
+      max: 6,
       step: 1,
       icon: <BoldGlyph />,
       formatValue: (value) => (

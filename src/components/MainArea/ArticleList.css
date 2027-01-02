@@ -204,7 +204,9 @@ html[data-os="other"] .article-list {
   font-weight: 700;
   color: var(--theme-primary-color);
   letter-spacing: -0.01em;
-  line-height: 1.2;
+  line-height: 1.28;
+  text-wrap: pretty;
+  line-break: strict;
   overflow-wrap: break-word;
   word-wrap: break-word;
   word-break: break-word;
@@ -215,26 +217,23 @@ html[data-os="other"] .article-list {
 
 .article-list-subtitle {
   margin: 4px 0 0 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: rgba(0, 0, 0, 0.6);
-  letter-spacing: -0.01em;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--theme-text-secondary);
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
   transition:
     font-size var(--article-list-header-transition-duration) ease-in,
     margin-top var(--article-list-header-transition-duration) ease-in;
 }
 
-[data-theme="dark"] .article-list-subtitle {
-  color: rgba(255, 255, 255, 0.6);
-}
-
 .article-list-title-section-scrolled .article-list-title {
   font-size: 16px;
-  line-height: 1.15;
+  line-height: 1.24;
 }
 
 .article-list-title-section-scrolled .article-list-subtitle {
-  font-size: 12px;
+  font-size: 11px;
   margin-top: 2px;
 }
 
@@ -277,7 +276,7 @@ html[data-os="other"] .article-list {
   max-width: var(--max-article-width);
   width: var(--article-list-column-width);
   margin: 0 auto;
-  padding: 10px var(--article-list-content-padding-x);
+  padding: 11px var(--article-list-content-padding-x);
   position: relative;
   display: flex;
   flex-direction: column;
@@ -449,7 +448,7 @@ html[data-os="other"] .article-list {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 2px;
+  margin-bottom: 3px;
   margin-left: var(--article-list-favicon-hang);
   gap: 8px;
 }
@@ -457,19 +456,23 @@ html[data-os="other"] .article-list {
 /* Article Source Left (relative container for favicon and text) */
 .article-list-item-source-left {
   margin-left: 0;
-  line-height: 1;
+  line-height: 1.1;
   display: flex;
   align-items: center;
 }
 
 /* Article Source Text (keeps original alignment) */
 .article-list-item-source-text {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  color: var(--theme-text-secondary);
-  opacity: 0.6;
+  color: var(--theme-text-tertiary);
   text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.article-list-item-source-text .article-text-non-ascii {
   letter-spacing: 0;
+  text-transform: none;
 }
 
 /* Article Item Header */
@@ -477,7 +480,7 @@ html[data-os="other"] .article-list {
   display: flex;
   align-items: center;
   gap: var(--article-list-favicon-title-gap);
-  margin-bottom: 2px;
+  margin-bottom: 4px;
   font-weight: 600;
   min-width: 0;
 }
@@ -527,7 +530,9 @@ html[data-os="other"] .article-list {
   font-size: 15px;
   font-weight: 600;
   color: var(--theme-primary-color);
-  line-height: 1.3;
+  line-height: 1.38;
+  text-wrap: pretty;
+  line-break: strict;
   word-break: break-word;
   letter-spacing: -0.01em;
   font-family: var(--font-family-article-title);
@@ -538,6 +543,10 @@ html[data-os="other"] .article-list {
   line-clamp: 3;
   -webkit-box-orient: vertical;
   box-orient: vertical;
+}
+
+.article-list-item-title .article-text-non-ascii {
+  letter-spacing: 0;
 }
 
 /* Unread indicator */
@@ -551,10 +560,10 @@ html[data-os="other"] .article-list {
 
 /* Article Description */
 .article-list-item-description {
-  font-size: 14px;
-  font-weight: 500;
+  font-size: 13.5px;
+  font-weight: 400;
   color: var(--theme-text-subdued);
-  line-height: 1.4;
+  line-height: 1.52;
   margin-left: calc(var(--article-list-favicon-chip-size) + var(--article-list-favicon-title-gap));
   overflow: hidden;
   text-overflow: ellipsis;
@@ -564,7 +573,7 @@ html[data-os="other"] .article-list {
   -webkit-box-orient: vertical;
   box-orient: vertical;
   margin-bottom: 0;
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   font-family: var(--font-family-article-content);
 }
 
@@ -623,8 +632,8 @@ html[data-os="other"] .article-list {
 
 /* Density: Compact — one line per row (favicon, title, source, time); no description or preview. */
 .article-list-item--compact .article-list-item-content {
-  padding-top: 5px;
-  padding-bottom: 5px;
+  padding-top: 6px;
+  padding-bottom: 6px;
 }
 
 .article-list-item-compact-row {
@@ -663,7 +672,7 @@ html[data-os="other"] .article-list {
   height: auto;
   aspect-ratio: 16 / 9;
   max-height: 220px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
   border-radius: 8px;
 }
 
@@ -694,10 +703,10 @@ html[data-os="other"] .article-list {
 
 /* Article Date */
 .article-list-item-date {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  color: var(--theme-text-secondary);
-  opacity: 0.6;
+  color: var(--theme-text-tertiary);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex-shrink: 0;
 }

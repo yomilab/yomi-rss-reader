@@ -9,7 +9,7 @@ import { FontStack } from "@/services/settings/fontFamilies";
 const defaultReadingLayout = {
   enabled: false,
   fontSize: 18,
-  fontWeight: 500,
+  fontWeight: 400,
   lineSpacing: 1.8,
   characterSpacing: 0,
   wordSpacing: 0,
@@ -58,7 +58,7 @@ vi.mock("@/services/settings", () => ({
     readingLayout: {
       enabled: false,
       fontSize: 18,
-      fontWeight: 500,
+      fontWeight: 400,
       lineSpacing: 1.8,
       characterSpacing: 0,
       wordSpacing: 0,
@@ -344,7 +344,7 @@ describe("SettingsWindow", () => {
   it("keeps reading sliders on the same step after settings reload", async () => {
     const cases = [
       { label: "Font size", sliderValue: -1, expectedPatch: { fontSize: 17 } },
-      { label: "Font weight", sliderValue: -1, expectedPatch: { fontWeight: 450 } },
+      { label: "Font weight", sliderValue: -1, expectedPatch: { fontWeight: 350 } },
       { label: "Line spacing", sliderValue: -1, expectedPatch: { lineSpacing: 1.75 } },
       { label: "Text width", sliderValue: -1, expectedPatch: { maxWidth: 710 } },
     ];

@@ -24,6 +24,7 @@ import { getRendererWindowType, type RendererWindowType } from "./utils/renderer
 import "./styles/google-sans.css";
 import "./styles/golos-text.css";
 import "./styles/aktiv-grotesk.css";
+import "./styles/cjk-fonts.css";
 import "./styles/theme.css";
 import "./styles/framework/index.css";
 import "./styles/base.css";

@@ -30,12 +30,6 @@
   transform-origin: 50% 50%;
 }
 
-/* Make icons bolder */
-.icon svg {
-  stroke-width: 0.5px;
-  stroke: currentColor;
-}
-
 /* Hover effect for widget buttons */
 .sidebar-widgets-container .button.is-text.is-small {
   padding: var(--widget-button-padding);

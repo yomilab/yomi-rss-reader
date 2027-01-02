@@ -267,8 +267,8 @@ html[data-os="other"] .article-view.article-view-embedded {
 
 /* Article Header */
 .article-view-header {
-  margin-bottom: 16px;
-  padding-bottom: 12px;
+  margin-bottom: 20px;
+  padding-bottom: 14px;
 }
 
 /* Clickable Header Area */
@@ -326,7 +326,7 @@ html[data-os="other"] .article-view.article-view-embedded {
   font-weight: 500;
   color: var(--system-accent-color);
   text-transform: uppercase;
-  letter-spacing: 0;
+  letter-spacing: 0.06em;
   font-family: var(--font-family-article-title);
   overflow-wrap: break-word;
   word-wrap: break-word;
@@ -340,21 +340,35 @@ html[data-os="other"] .article-view.article-view-embedded {
   padding-left: 0;
   font-family: var(--font-family-article-title);
   text-transform: uppercase;
+  letter-spacing: 0.06em;
   overflow-wrap: break-word;
   word-wrap: break-word;
 }
 
+.article-view-source-feed-title .article-text-non-ascii,
+.article-view-source-author .article-text-non-ascii {
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 /* Article Title */
 .article-view-title {
-  margin: 0 0 8px 0;
+  margin: 0 0 10px 0;
   font-size: clamp(1.35rem, 1.5vw + 0.95rem, 2.1rem); /* slightly smaller fluid range */
   font-weight: 700;
-  line-height: 1.1;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
   color: var(--theme-primary-color);
   font-family: var(--font-family-article-title);
+  text-wrap: pretty;
+  line-break: strict;
   overflow-wrap: break-word;
   word-wrap: break-word;
   word-break: break-word; /* fallback for some browsers */
+}
+
+.article-view-title .article-text-non-ascii {
+  letter-spacing: 0;
 }
 
 /* Published date · reading time, under the source line */

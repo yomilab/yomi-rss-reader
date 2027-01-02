@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{BufRead, BufReader},
+    io::BufReader,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -17,7 +17,8 @@ use crate::settings::SettingsState;
 
 use super::export_format::{
     build_saved_articles_index_markdown, create_saved_article_markdown,
-    create_saved_article_markdown_file_name, encode_path_segment, normalize_title, SavedArticleIndexEntry,
+    create_saved_article_markdown_file_name, encode_path_segment, normalize_title,
+    parse_saved_article_markdown_identity, SavedArticleIndexEntry,
     SAVED_ARTICLES_MARKDOWN_ARTICLES_DIR, SAVED_ARTICLES_MARKDOWN_INDEX_FILE,
 };
 
@@ -434,8 +435,9 @@ fn existing_markdown_files(
     articles_dir: &Path,
     names: &[String],
 ) -> HashMap<(String, String), VecDeque<String>> {
-    // Read only the generated header. This recognizes earlier exports and
-    // files written before an interrupted reconcile could save its index.
+    // Read only the generated header. This recognizes both current YAML
+    // frontmatter and earlier `# Title` / `Source:` exports written before
+    // this change or before an interrupted reconcile could save its index.
     let mut by_article = HashMap::<_, VecDeque<_>>::new();
     for name in names {
         let path = articles_dir.join(name);
@@ -445,16 +447,11 @@ fn existing_markdown_files(
         let Ok(file) = fs::File::open(path) else {
             continue;
         };
-        let mut lines = BufReader::new(file).lines();
-        if let (Some(Ok(title)), Some(Ok(source))) = (lines.next(), lines.next()) {
-            if let (Some(title), Some(source)) =
-                (title.strip_prefix("# "), source.strip_prefix("Source: "))
-            {
-                by_article
-                    .entry((title.to_string(), source.to_string()))
-                    .or_default()
-                    .push_back(name.clone());
-            }
+        if let Some(identity) = parse_saved_article_markdown_identity(BufReader::new(file)) {
+            by_article
+                .entry(identity)
+                .or_default()
+                .push_back(name.clone());
         }
     }
     by_article
@@ -671,6 +668,42 @@ mod tests {
         assert_eq!(list_markdown_names(&articles_dir).unwrap(), names);
         assert_eq!(fs::read_to_string(index_path).unwrap(), index_before);
         assert_eq!(fs::read_to_string(edited_file).unwrap(), edited);
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconcile_recognizes_mixed_legacy_and_frontmatter_files_without_duplicating() {
+        let root = std::env::temp_dir().join(format!("kiji-sync-mixed-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("library.db");
+        let mut connection = Connection::open(&db_path).unwrap();
+        crate::db::run_migrations(&mut connection).unwrap();
+        connection.execute_batch(
+            "INSERT INTO saved_articles (id, article_hash, title, link, content, saved_date) VALUES
+                ('legacy', 'h1', 'Legacy Note', 'https://example.com/legacy', '<p>Old body</p>', '01'),
+                ('fresh', 'h2', 'Fresh Note', 'https://example.com/fresh', '<h1>Fresh Note</h1><p>New body</p>', '02');",
+        ).unwrap();
+
+        let folder = root.join("sync");
+        let articles_dir = folder.join(SAVED_ARTICLES_MARKDOWN_ARTICLES_DIR);
+        fs::create_dir_all(&articles_dir).unwrap();
+        let legacy_path = articles_dir.join("Legacy Note.md");
+        let legacy_content = "# Legacy Note\nSource: https://example.com/legacy\n\n---\n\nMy kept highlights.";
+        fs::write(&legacy_path, legacy_content).unwrap();
+
+        reconcile_folder(&db_path, &folder, "mixed format reconcile").unwrap();
+
+        let names = list_markdown_names(&articles_dir).unwrap();
+        assert_eq!(names, vec!["Fresh Note.md".to_string(), "Legacy Note.md".to_string()]);
+        // Existing legacy file is preserved untouched and not duplicated as Legacy Note-2.md.
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_content);
+        // Newly synced file uses YAML frontmatter with no duplicate H1.
+        let fresh_content = fs::read_to_string(articles_dir.join("Fresh Note.md")).unwrap();
+        assert!(fresh_content.starts_with("---\ntitle: \"Fresh Note\"\nsource: \"https://example.com/fresh\"\n"));
+        assert!(!fresh_content.contains("# Fresh Note"));
+        assert!(fresh_content.ends_with("\n---\n\nNew body\n"));
+
         drop(connection);
         fs::remove_dir_all(root).unwrap();
     }

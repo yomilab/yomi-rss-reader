@@ -19,7 +19,7 @@ export interface ReadingLayoutSettings {
 const DEFAULT_READING_LAYOUT: ReadingLayoutSettings = {
   enabled: true,
   fontSize: 18,
-  fontWeight: 500,
+  fontWeight: 400,
   lineSpacing: 1.8,
   characterSpacing: 0,
   wordSpacing: 0,

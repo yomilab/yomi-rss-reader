@@ -72,7 +72,7 @@ class ArticleContentElement extends HTMLElement {
 
       .article-content-container {
         font-size: inherit;
-        font-weight: var(--article-content-font-weight, 500);
+        font-weight: var(--article-content-font-weight, 400);
         line-height: var(--article-content-line-height, 1.8);
         letter-spacing: var(--article-content-letter-spacing, 0em);
         word-spacing: var(--article-content-word-spacing, 0em);
@@ -81,13 +81,16 @@ class ArticleContentElement extends HTMLElement {
         font-family: var(--ac-font-family);
         max-width: 100%;
         margin: 0 auto;
-        -webkit-font-smoothing: antialiased;
-        -moz-osx-font-smoothing: grayscale;
+        -webkit-font-smoothing: auto;
         text-rendering: optimizeLegibility;
+        text-wrap: pretty;
+        line-break: strict;
+        hanging-punctuation: allow-end;
+        text-autospace: normal;
       }
 
       .article-content-container p {
-        margin: 0 0 1.25em 0;
+        margin: 0 0 1.3em 0;
       }
 
       .article-content-container h1,
@@ -97,18 +100,60 @@ class ArticleContentElement extends HTMLElement {
       .article-content-container h5,
       .article-content-container h6 {
         font-family: var(--ac-title-font-family);
+        color: var(--ac-text-primary);
+        text-wrap: pretty;
+        line-break: strict;
       }
 
-      .article-content-container h2,
-      .article-content-container h3,
-      .article-content-container h4 {
-        margin: 1.5em 0 0.5em 0;
-        line-height: 1.3;
+      .article-content-container h1 {
+        font-size: 1.45em;
+        font-weight: 700;
+        line-height: 1.32;
+        letter-spacing: -0.015em;
+        margin: 2em 0 0.55em 0;
       }
 
       .article-content-container h2 {
-        letter-spacing: -0.02em;
+        font-size: 1.28em;
         font-weight: 700;
+        line-height: 1.34;
+        letter-spacing: -0.012em;
+        margin: 2em 0 0.5em 0;
+      }
+
+      .article-content-container h3 {
+        font-size: 1.12em;
+        font-weight: 600;
+        line-height: 1.36;
+        letter-spacing: -0.008em;
+        margin: 1.8em 0 0.45em 0;
+      }
+
+      .article-content-container h4 {
+        font-size: 1em;
+        font-weight: 600;
+        line-height: 1.4;
+        letter-spacing: -0.004em;
+        margin: 1.6em 0 0.35em 0;
+      }
+
+      .article-content-container h5,
+      .article-content-container h6 {
+        font-size: 0.94em;
+        font-weight: 600;
+        line-height: 1.4;
+        letter-spacing: 0;
+        margin: 1.4em 0 0.3em 0;
+      }
+
+      .article-content-container :is(h1, h2, h3, h4, h5, h6) .article-text-non-ascii {
+        letter-spacing: 0;
+      }
+
+      .article-content-container hr {
+        border: 0;
+        border-top: 1px solid color-mix(in srgb, var(--ac-text-color) 14%, transparent);
+        margin: 2em 0;
       }
 
       .article-text-non-ascii {
@@ -408,23 +453,31 @@ class ArticleContentElement extends HTMLElement {
       .article-content-container a {
         color: var(--ac-accent-color) !important;
         text-decoration: underline;
+        text-decoration-color: color-mix(in srgb, var(--ac-accent-color) 35%, transparent);
         text-decoration-thickness: 1px;
-        text-underline-offset: 2px;
+        text-underline-offset: 0.22em;
+        text-decoration-skip-ink: auto;
+        transition: text-decoration-color 0.14s ease;
         cursor: pointer;
       }
 
       .article-content-container a:hover {
-        text-decoration-thickness: 2px;
+        text-decoration-color: var(--ac-accent-color);
+        text-decoration-thickness: 1.5px;
       }
 
       .article-content-container blockquote {
-        margin: 1.5em 0;
-        padding: 0.5em 0 0.5em 0.75em;
-        border-left: 3px solid var(--ac-accent-color);
+        margin: 1.6em 0;
+        padding: 0.25em 1em 0.25em 1.25em;
+        border-left: 2.5px solid color-mix(in srgb, var(--ac-accent-color) 55%, transparent);
         color: var(--ac-text-secondary);
         font-style: italic;
-        font-size: 0.92em;
-        line-height: 1.45;
+        font-size: 0.95em;
+        line-height: 1.65;
+      }
+
+      .article-content-container blockquote .article-text-non-ascii {
+        font-style: normal;
       }
 
       .article-content-container blockquote > * {
@@ -437,15 +490,32 @@ class ArticleContentElement extends HTMLElement {
       }
 
       .article-content-container table {
+        margin: 1.6em 0;
+        width: 100%;
         border-collapse: collapse;
         display: block;
         overflow-x: auto;
+        font-size: 0.92em;
+        line-height: 1.55;
+        font-variant-numeric: tabular-nums;
       }
 
       .article-content-container td,
       .article-content-container th {
-        padding: 0.35em 0.6em;
+        padding: 0.55em 0.75em;
         vertical-align: top;
+        text-align: left;
+        border-bottom: 1px solid color-mix(in srgb, var(--ac-text-color) 10%, transparent);
+      }
+
+      .article-content-container th {
+        font-weight: 600;
+        color: var(--ac-text-primary);
+        border-bottom-color: color-mix(in srgb, var(--ac-text-color) 20%, transparent);
+      }
+
+      .article-content-container tbody tr:last-child td {
+        border-bottom-color: color-mix(in srgb, var(--ac-text-color) 16%, transparent);
       }
 
       .article-content-container blockquote pre,
@@ -459,61 +529,79 @@ class ArticleContentElement extends HTMLElement {
         word-break: break-word;
       }
 
+      .article-content-container pre,
+      .article-content-container code,
+      .article-content-container kbd,
+      .article-content-container samp {
+        text-autospace: no-autospace;
+      }
+
       .article-content-container code {
         background-color: var(--ac-code-bg-inline);
         color: var(--ac-text-primary);
-        padding: 0.1em 0.35em;
-        border-radius: 4px;
-        font-size: 0.82em;
-        line-height: 1.25;
+        padding: 0.12em 0.42em;
+        border-radius: 5px;
+        font-size: 0.86em;
+        line-height: 1.3;
+        font-variant-numeric: tabular-nums;
       }
 
       .article-content-container pre {
         background-color: var(--ac-code-bg-strong);
         color: var(--ac-code-fg-strong);
-        padding: 10px 12px;
-        border-radius: 6px;
+        padding: 16px 18px;
+        border-radius: 10px;
         overflow-x: auto;
-        margin: 16px 0;
-        line-height: 1.3;
+        margin: 1.6em 0;
+        line-height: 1.6;
       }
 
       .article-content-container pre code {
         background-color: transparent;
         color: inherit;
         padding: 0;
-        font-size: 0.76em;
-        line-height: 1.2;
+        font-size: 0.82em;
+        line-height: 1.6;
         white-space: pre;
         word-break: normal;
       }
 
       .article-content-container blockquote code {
-        font-size: 0.78em;
+        font-size: 0.84em;
       }
 
       .article-content-container blockquote pre code {
-        font-size: 0.72em;
-        line-height: 1.2;
+        font-size: 0.78em;
+        line-height: 1.55;
       }
 
       .article-content-container ul,
       .article-content-container ol {
-        margin: 1em 0;
+        margin: 1.2em 0 1.4em;
         padding-left: 0;
         list-style: none;
+      }
+
+      .article-content-container ul ul,
+      .article-content-container ul ol,
+      .article-content-container ol ul,
+      .article-content-container ol ol {
+        margin: 0.45em 0;
       }
 
       .article-content-container ul > li,
       .article-content-container ol > li {
         display: block;
+        padding-left: 1.5em;
         margin-bottom: 0.5em;
       }
 
       .article-content-container ul > li::before {
         content: "•";
         float: left;
-        width: 1em;
+        margin-left: -1.5em;
+        width: 1.5em;
+        color: var(--ac-text-secondary);
       }
 
       .article-content-container ol {
@@ -527,7 +615,15 @@ class ArticleContentElement extends HTMLElement {
       .article-content-container ol > li::before {
         content: counter(list-counter) ".";
         float: left;
-        width: 1em;
+        margin-left: -1.5em;
+        width: 1.5em;
+        color: var(--ac-text-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .article-content-container ul > li.no-list-marker,
+      .article-content-container ol > li.no-list-marker {
+        padding-left: 0;
       }
 
       .article-content-container ul > li.no-list-marker::before,
@@ -540,6 +636,7 @@ class ArticleContentElement extends HTMLElement {
       .article-content-container ul > li:has(> section, > div, > pre, > article, > figure, > blockquote, > table),
       .article-content-container ol > li:has(> section, > div, > pre, > article, > figure, > blockquote, > table) {
         display: block;
+        padding-left: 0;
       }
 
       .article-content-container ul > li:has(> section, > div, > pre, > article, > figure, > blockquote, > table)::before,
